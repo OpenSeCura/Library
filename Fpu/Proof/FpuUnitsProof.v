@@ -20,17 +20,20 @@
  * For each unit, `finish (step^n (init req)) = spec req` (`*_StageValAt_spec`), and the generic
  * controller theorems of `ImplStagedProof.v` instantiated for the unit.
  * - Square root: `sqrtSpec` is literally `sqrtFinish (sqrtStep^(f+3) (sqrtInit req))`.
- * - Pipe: after `mul_stages` stages the multiplier accumulator holds the significand product, so
- *   `pipeFinish` = `pipeFinishCore info (sigProduct ..)` = `pipeSpec`.
+ * - FMA pipe: after `mul_stages` stages the multiplier accumulator holds the significand
+ *   product, so `pipeFinish` = `fmaFinishCore info (sigProduct ..)` = `FpCore.fmaSpec`.
  * - Divide: the restoring recurrence keeps `siga * 2^k = 2 * quot * sigb + rem` with
  *   `rem < 2 * sigb`; after `f + 3` steps `quot` and `rem <> 0` are the spec's `Div` and `Rem <> 0`.
- * The finish functions (`pipeFinishCore`, `divFinishCore`, `sqrtFinish`) are never unfolded.
+ * The finish functions (`fmaFinishCore`, `divFinishCore`, `sqrtFinish`) are never unfolded.
  *)
 
 From Stdlib Require Import String List ZArith Zmod Zmod.Bits Lia Bool.
 From Guru Require Import Primitives Library Syntax Combinators Notations Semantics Composition Theorems HelperLemmas ActionSim.
-From Fpu Require Import FpUtil FpCore IntMul ImplStaged ImplFpuUnits.
-From Fpu Require Import IntMulProof ImplStagedProof FpUtilLemmas.
+From Common Require Import IntMul ImplStaged.
+From Common Require Import Util.
+From Fpu Require Import FpCore ImplFpuUnits FmaStagesProof.
+From Common Require Import IntMulProof ImplStagedProof.
+From Common Require Import UtilLemmas.
 
 Unset Implicit Arguments.
 
@@ -80,34 +83,34 @@ End SqrtProof.
  * =========================================================================== *)
 
 Section PipeProof.
-  Variable e f xlen wlen : Z.
+  Variable e f xlen : Z.
   Variable mul_stages mul_bps : nat.
 
   Local Abbreviation mw := (mul_stages * mul_bps)%nat.
   Local Abbreviation dm := (dataLen mw).
-  Local Abbreviation SK := (PipeStateK e f xlen mw).
+  Local Abbreviation SK := (PipeStateK e f mw).
   Local Abbreviation init := (pipeInit e f xlen mul_stages mul_bps).
-  Local Abbreviation step := (pipeStep e f xlen mul_stages mul_bps).
-  Local Abbreviation finish := (pipeFinish e f xlen wlen mul_stages mul_bps).
+  Local Abbreviation step := (pipeStep e f mul_stages mul_bps).
+  Local Abbreviation finish := (pipeFinish e f mul_stages mul_bps).
 
   Hypothesis H_mw_pos : (0 < mw)%nat.
   Hypothesis H_f : 0 <= f.
   Hypothesis H_fit : f + 1 <= dm.
 
   (* The multiplier operands built by `pipeInit`. *)
-  Definition pipeOp1 (info : type (PipeInfoK e f xlen)) : bits dm :=
+  Definition pipeOp1 (info : type (FmaInfoK e f)) : bits dm :=
     evalExpr (zext (f + 1) dm (Var type (Bit (f + 1)) (info @% "ua" @% "sig"))).
-  Definition pipeOp2 (info : type (PipeInfoK e f xlen)) : bits dm :=
+  Definition pipeOp2 (info : type (FmaInfoK e f)) : bits dm :=
     evalExpr (zext (f + 1) dm (Var type (Bit (f + 1)) (info @% "ub" @% "sig"))).
-  Definition pipeExt2 (info : type (PipeInfoK e f xlen)) : bits (dm + dm) :=
+  Definition pipeExt2 (info : type (FmaInfoK e f)) : bits (dm + dm) :=
     evalExpr (ZeroExtend dm (Var type (Bit dm) (pipeOp2 info))).
 
   (* Multiplier state after `n` bits. *)
-  Definition pipeCoreAt (n : nat) (info : type (PipeInfoK e f xlen)) : type (MulCoreState dm) :=
+  Definition pipeCoreAt (n : nat) (info : type (FmaInfoK e f)) : type (MulCoreState dm) :=
     evalLetExpr (@mulMultiStep mw type n (pipeOp1 info) (pipeExt2 info) Zmod.zero).
 
   Lemma pipeInit_eval : forall req,
-    let info := evalLetExpr (pipeInfoOf true e f xlen type req) in
+    let info := evalLetExpr (fmaInfoOf true e f xlen type req) in
     evalLetExpr (init type req) = (info ,, (pipeOp1 info ,, (pipeExt2 info ,, (Zmod.zero ,, tt)))).
   Proof. intros req info; timeout 20 reflexivity. Qed.
 
@@ -119,26 +122,26 @@ Section PipeProof.
 
   Lemma pipeFinish_eval : forall info sh ext acc,
     evalLetExpr (finish type (info ,, (sh ,, (ext ,, (acc ,, tt))))) =
-    evalLetExpr (pipeFinishCore true e f xlen wlen type info
+    evalLetExpr (fmaFinishCore true e f type info
                    (evalExpr (trunc (dm + dm) (2 * f + 2) (Var type (Bit (dm + dm)) acc)))).
   Proof.
     intros; unfold pipeFinish; cbn [evalLetExpr].
-    apply f_equal; apply (f_equal2 (pipeFinishCore true e f xlen wlen type)); [timeout 20 reflexivity |].
+    apply f_equal; apply (f_equal2 (fmaFinishCore true e f type)); [timeout 20 reflexivity |].
     apply evalExpr_trunc_congr; reflexivity.
   Qed.
 
-  Lemma pipeSpec_eval : forall req,
-    let info := evalLetExpr (pipeInfoOf true e f xlen type req) in
-    evalLetExpr (pipeSpec true e f xlen wlen type req) =
-    evalLetExpr (pipeFinishCore true e f xlen wlen type info
+  Lemma fmaSpec_eval : forall req,
+    let info := evalLetExpr (fmaInfoOf true e f xlen type req) in
+    evalLetExpr (fmaSpec true e f xlen type req) =
+    evalLetExpr (fmaFinishCore true e f type info
                    (evalExpr (sigProduct f type (info @% "ua" @% "sig") (info @% "ub" @% "sig")))).
   Proof.
-    intros req info; unfold pipeSpec; cbn [evalLetExpr].
-    apply f_equal; apply (f_equal2 (pipeFinishCore true e f xlen wlen type)); timeout 20 reflexivity.
+    intros req info; unfold fmaSpec; cbn [evalLetExpr].
+    apply f_equal; apply (f_equal2 (fmaFinishCore true e f type)); timeout 20 reflexivity.
   Qed.
 
   Lemma StageValAt_pipe : forall k req,
-    let info := evalLetExpr (pipeInfoOf true e f xlen type req) in
+    let info := evalLetExpr (fmaInfoOf true e f xlen type req) in
     let core := pipeCoreAt (k * mul_bps) info in
     StageValAt init step k req =
     (info ,, (core @% "shiftOp" ,, (pipeExt2 info ,, (core @% "mulAcc" ,, tt)))).
@@ -189,12 +192,20 @@ Section PipeProof.
 
   Theorem Pipe_StageValAt_spec : forall req,
     evalLetExpr (finish type (StageValAt init step mul_stages req)) =
-    evalLetExpr (pipeSpec true e f xlen wlen type req).
+    evalLetExpr (fmaSpec true e f xlen type req).
   Proof.
     intros req.
-    rewrite StageValAt_pipe, pipeFinish_eval, pipeSpec_eval.
+    rewrite StageValAt_pipe, pipeFinish_eval, fmaSpec_eval.
     apply f_equal, f_equal.
     apply pipe_product_eq.
+  Qed.
+  (* The two registered finish steps are the finish. *)
+  Lemma pipePost_pipeMid : forall (st : type SK),
+    evalLetExpr (pipePost e f type (evalLetExpr (pipeMid e f mul_stages mul_bps type st))) =
+    evalLetExpr (finish type st).
+  Proof.
+    intros st; unfold pipePost, pipeMid, pipeFinish; cbn [evalLetExpr].
+    apply (fmaStages_eq true e f H_f).
   Qed.
 End PipeProof.
 
@@ -457,8 +468,111 @@ Lemma fpuCompute_dispatch : forall (e f xlen wlen : Z) (req : type (FpReqK e f x
   then evalExpr (fpRes e f xlen type (evalLetExpr (divSpec true e f xlen type req)))
   else if req @% "op" @% "sqrt"
   then evalExpr (fpRes e f xlen type (evalLetExpr (sqrtSpec true e f xlen type req)))
-  else evalLetExpr (pipeSpec true e f xlen wlen type req).
+  else if evalExpr (isQuickF type (req @% "op"))
+  then evalExpr (fpRes e f xlen type (evalLetExpr (quickFSpec true e f xlen wlen type req)))
+  else if evalExpr (isToInt type (req @% "op"))
+  then evalExpr (intRes e f xlen type (evalLetExpr (toIntSpec true e f xlen wlen type req)))
+  else evalExpr (fpRes e f xlen type (evalLetExpr (fmaSpec true e f xlen type req))).
 Proof. intros; exact eq_refl. Qed.
+
+(* ===========================================================================
+ * 5'. DIVIDE / SQUARE-ROOT UNIT
+ * =========================================================================== *)
+
+(* The shared registers run the divide unit's or the square-root unit's computation. *)
+Section DsProof.
+  Local Open Scope Z_scope.
+  Variable e f xlen : Z.
+  Hypothesis H_f : 0 <= f.
+
+  Local Abbreviation SK := (DsStateK e f).
+  Local Abbreviation DK := (DivStateK e f).
+  Local Abbreviation QK := (SqrtStateK e f).
+  Local Abbreviation dinit := (divInit e f xlen).
+  Local Abbreviation dstep := (divStep e f).
+  Local Abbreviation qinit := (sqrtInit true e f xlen).
+  Local Abbreviation qstep := (sqrtStep e f).
+
+  Definition dOf (d : type DK) : type SK := evalExpr (dsOfDiv e f type d).
+  Definition qOf (q : type QK) : type SK := evalExpr (dsOfSqrt e f type q).
+
+  Lemma divOfDs_dOf : forall d : type DK, evalExpr (divOfDs e f type (dOf d)) = d.
+  Proof.
+    intros [[rm [ua [ub []]]] [rem [den [quot []]]]].
+    unfold dOf, divOfDs, dsOfDiv.
+    Local Opaque trunc zext.
+    cbn -[Z.mul Z.add].
+    match goal with |- context [evalExpr (trunc (f + 5) (f + 2) ?y)] =>
+      replace (evalExpr (trunc (f + 5) (f + 2) y)) with rem
+        by (symmetry; etransitivity; [| apply (trunc_zext_id (f + 2) (f + 5) rem); lia];
+            apply evalExpr_trunc_congr; cbn -[Z.mul Z.add]; apply evalExpr_zext_congr; reflexivity) end.
+    match goal with |- context [evalExpr (trunc (2 * f + 6) (f + 1) ?y)] =>
+      replace (evalExpr (trunc (2 * f + 6) (f + 1) y)) with den
+        by (symmetry; etransitivity; [| apply (trunc_zext_id (f + 1) (2 * f + 6) den); lia];
+            apply evalExpr_trunc_congr; cbn -[Z.mul Z.add]; apply evalExpr_zext_congr; reflexivity) end.
+    reflexivity.
+    Local Transparent trunc zext.
+  Qed.
+
+  Lemma sqrtOfDs_qOf : forall q : type QK, evalExpr (sqrtOfDs e f type (qOf q)) = q.
+  Proof. intros [[rm [a [ua []]]] [rad [rem [root []]]]]; reflexivity. Qed.
+
+  Lemma dsStep_dOf : forall d : type DK,
+    evalLetExpr (dsStep e f type (dOf d)) = dOf (evalLetExpr (dstep type d)).
+  Proof.
+    intros d; unfold dsStep; cbn [evalLetExpr].
+    change (dOf (evalLetExpr (dstep type (evalExpr (divOfDs e f type (dOf d))))) = dOf (evalLetExpr (dstep type d))).
+    rewrite divOfDs_dOf; reflexivity.
+  Qed.
+
+  Lemma dsStep_qOf : forall q : type QK,
+    evalLetExpr (dsStep e f type (qOf q)) = qOf (evalLetExpr (qstep type q)).
+  Proof.
+    intros q; unfold dsStep; cbn [evalLetExpr].
+    change (qOf (evalLetExpr (qstep type (evalExpr (sqrtOfDs e f type (qOf q))))) = qOf (evalLetExpr (qstep type q))).
+    rewrite sqrtOfDs_qOf; reflexivity.
+  Qed.
+
+  Lemma dsFinish_dOf : forall d : type DK,
+    evalLetExpr (dsFinish e f type (dOf d)) = evalLetExpr (divFinish e f type d).
+  Proof.
+    intros d; unfold dsFinish; cbn [evalLetExpr].
+    change (evalLetExpr (divFinish e f type (evalExpr (divOfDs e f type (dOf d)))) = evalLetExpr (divFinish e f type d)).
+    rewrite divOfDs_dOf; reflexivity.
+  Qed.
+
+  Lemma dsFinish_qOf : forall q : type QK,
+    evalLetExpr (dsFinish e f type (qOf q)) = evalLetExpr (sqrtFinish true e f type q).
+  Proof.
+    intros q; unfold dsFinish; cbn [evalLetExpr].
+    change (evalLetExpr (sqrtFinish true e f type (evalExpr (sqrtOfDs e f type (qOf q)))) =
+            evalLetExpr (sqrtFinish true e f type q)).
+    rewrite sqrtOfDs_qOf; reflexivity.
+  Qed.
+
+  Lemma StageValAt_ds : forall n req,
+    StageValAt (dsInit e f xlen) (dsStep e f) n req =
+    if req @% "op" @% "sqrt" then qOf (StageValAt qinit qstep n req) else dOf (StageValAt dinit dstep n req).
+  Proof.
+    induction n as [| n IH]; intros req; cbn [StageValAt].
+    - unfold dsInit; cbn [evalLetExpr].
+      change ((if req @% "op" @% "sqrt" then qOf (evalLetExpr (qinit type req)) else dOf (evalLetExpr (dinit type req))) =
+              (if req @% "op" @% "sqrt" then qOf (evalLetExpr (qinit type req)) else dOf (evalLetExpr (dinit type req)))).
+      reflexivity.
+    - rewrite IH; destruct (req @% "op" @% "sqrt"); [apply dsStep_qOf | apply dsStep_dOf].
+  Qed.
+
+  Theorem Ds_StageValAt_spec : forall req,
+    evalLetExpr (dsFinish e f type (StageValAt (dsInit e f xlen) (dsStep e f) (divSteps f) req)) =
+    if req @% "op" @% "sqrt"
+    then evalLetExpr (sqrtSpec true e f xlen type req)
+    else evalLetExpr (divSpec true e f xlen type req).
+  Proof.
+    intros req; rewrite StageValAt_ds; destruct (req @% "op" @% "sqrt").
+    - rewrite dsFinish_qOf; exact (Sqrt_StageValAt_spec e f xlen req).
+    - rewrite dsFinish_dOf; exact (Div_StageValAt_spec e f xlen H_f req).
+  Qed.
+End DsProof.
 
 (* ===========================================================================
  * 6. CONTROLLER THEOREMS FOR THE THREE UNITS
@@ -484,22 +598,22 @@ Proof.
 Qed.
 
 Section PipeUnitInvariants.
-  Variable e f xlen wlen : Z.
+  Variable e f xlen : Z.
   Variable mul_stages mul_bps : nat.
 
   Local Abbreviation mw := (mul_stages * mul_bps)%nat.
-  Local Abbreviation SK := (PipeStateK e f xlen mw).
+  Local Abbreviation SK := (PipeStateK e f mw).
   Local Abbreviation IK := (FpReqK e f xlen).
   Local Abbreviation init := (pipeInit e f xlen mul_stages mul_bps).
-  Local Abbreviation step := (pipeStep e f xlen mul_stages mul_bps).
-  Local Abbreviation finish := (pipeFinish e f xlen wlen mul_stages mul_bps).
+  Local Abbreviation step := (pipeStep e f mul_stages mul_bps).
+  Local Abbreviation finish := (pipeFinish e f mul_stages mul_bps).
 
   Definition FpPipe_StageAtStep (inp : type IK) (k : nat) (fs : TreeState ElemState (fifoTree 1 SK)) : Prop :=
     PipeStageAtStep IK SK init step inp k fs.
 
   Theorem FpPipe_Enq_Stage0 :
-    forall {env : Env (fpPipeTree e f xlen mul_stages mul_bps)} (inp : type IK)
-           (s s' : TreeState ElemState (fpPipeTree e f xlen mul_stages mul_bps)) ret,
+    forall {env : Env (fpPipeTree e f mul_stages mul_bps)} (inp : type IK)
+           (s s' : TreeState ElemState (fpPipeTree e f mul_stages mul_bps)) ret,
       fifo1_size (s.(Fst)) = Zmod.of_Z 2 0 ->
       SemAction env (fpPipeEnq e f xlen mul_stages mul_bps type inp) s s' ret ->
       FpPipe_StageAtStep inp 0%nat (s'.(Fst)).
@@ -522,24 +636,24 @@ Section PipeUnitInvariants.
   Qed.
 
   Theorem FpPipe_First_Spec :
-    forall {env : Env (fpPipeTree e f xlen mul_stages mul_bps)} (inp : type IK)
-           (s s' : TreeState ElemState (fpPipeTree e f xlen mul_stages mul_bps)) optOut,
+    forall {env : Env (fpPipeTree e f mul_stages mul_bps)} (inp : type IK)
+           (s s' : TreeState ElemState (fpPipeTree e f mul_stages mul_bps)) optOut,
       (0 < mw)%nat -> 0 <= f -> f + 1 <= dataLen mw ->
       FpPipe_StageAtStep inp mul_stages (stagedLastFifo SK mul_stages s) ->
-      SemAction env (fpPipeFirst e f xlen wlen mul_stages mul_bps type) s s' optOut ->
+      SemAction env (fpPipeFirst e f mul_stages mul_bps type) s s' optOut ->
       s' = s /\
-      optOut = evalExpr (mkSome (Const type (FpResK e f xlen) (evalLetExpr (pipeSpec true e f xlen wlen type inp)))).
+      optOut = evalExpr (mkSome (Const type (FpOutK e f) (evalLetExpr (fmaSpec true e f xlen type inp)))).
   Proof.
     intros env inp s s' optOut Hmw Hf Hfit Hstage Hsem.
-    exact (Pipe_First_Spec IK SK (FpResK e f xlen) mul_stages init step finish (pipeSpec true e f xlen wlen)
-             inp s s' optOut (Pipe_StageValAt_spec e f xlen wlen mul_stages mul_bps Hmw Hf Hfit inp) Hstage Hsem).
+    exact (Pipe_First_Spec IK SK (FpOutK e f) mul_stages init step finish (fmaSpec true e f xlen)
+             inp s s' optOut (Pipe_StageValAt_spec e f xlen mul_stages mul_bps Hmw Hf Hfit inp) Hstage Hsem).
   Qed.
 
   Theorem FpPipe_Deq_LastStage :
-    forall {env : Env (fpPipeTree e f xlen mul_stages mul_bps)}
-           (s s' : TreeState ElemState (fpPipeTree e f xlen mul_stages mul_bps)) ret,
+    forall {env : Env (fpPipeTree e f mul_stages mul_bps)}
+           (s s' : TreeState ElemState (fpPipeTree e f mul_stages mul_bps)) ret,
       fifo1_size (stagedLastFifo SK mul_stages s) = Zmod.of_Z 2 1 ->
-      SemAction env (fpPipeDeq e f xlen mul_stages mul_bps type) s s' ret ->
+      SemAction env (fpPipeDeq e f mul_stages mul_bps type) s s' ret ->
       fifo1_size (stagedLastFifo SK mul_stages s') = Zmod.of_Z 2 0.
   Proof.
     intros env s s' ret Hfull Hsem.

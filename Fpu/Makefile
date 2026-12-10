@@ -21,6 +21,7 @@ Makefile.coq.all: force
 
 coq: Makefile.coq.all
 	$(MAKE) -j -C ../../Guru coq
+	$(MAKE) -C ../Common coq
 	$(MAKE) -f Makefile.coq.all
 
 all: coq

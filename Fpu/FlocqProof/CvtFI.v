@@ -29,7 +29,9 @@ From Stdlib Require Import String List ZArith Zmod Zmod.Bits Reals Lia Lra Bool.
 From Stdlib Require Import Floats.SpecFloat.
 From Flocq Require Import Core.Core Calc.Bracket IEEE754.BinarySingleNaN IEEE754.Binary IEEE754.Bits.
 From Guru Require Import Primitives Library Syntax Combinators Notations Semantics.
-From Fpu Require Import FpUtil FpCore FpCoreRef FpUtilLemmas ExpShift IntMulProof.
+From Common Require Import IntMulProof.
+From Common Require Import Util UtilLemmas.
+From Fpu Require Import FpCore FpCoreRef ExpShift.
 From Fpu.FlocqProof Require Import Glue Flags Decode RoundBits RoundLoc RoundCore NormRound Unpack Mul CvtIF CvtRound CvtFF.
 
 Import ListNotations.

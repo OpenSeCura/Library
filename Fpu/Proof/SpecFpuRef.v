@@ -25,7 +25,8 @@
 
 From Stdlib Require Import String List ZArith Zmod Lia Bool.
 From Guru Require Import Primitives Library Syntax Combinators Notations Semantics Composition Theorems.
-From Fpu Require Import FpUtil FpCore FpCoreRef SpecFpu FpCoreRefProof.
+From Common Require Import Util.
+From Fpu Require Import FpCore FpCoreRef SpecFpu FpCoreRefProof.
 
 Import ListNotations.
 Local Open Scope Z_scope.

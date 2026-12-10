@@ -28,7 +28,9 @@ From Stdlib Require Import String List ZArith Zmod Zmod.Bits Reals Lia Lra Bool.
 From Stdlib Require Import Floats.SpecFloat.
 From Flocq Require Import Core.Core Calc.Bracket IEEE754.BinarySingleNaN.
 From Guru Require Import Primitives Library Syntax Combinators Notations Semantics.
-From Fpu Require Import FpUtil FpCore FpCoreRef FpUtilLemmas ExpShift IntMulProof.
+From Common Require Import IntMulProof.
+From Common Require Import Util UtilLemmas.
+From Fpu Require Import FpCore FpCoreRef ExpShift.
 From Fpu.FlocqProof Require Import Glue Flags Decode RoundBits RoundLoc RoundCore NormRound Unpack Mul.
 
 Import ListNotations.
@@ -801,9 +803,9 @@ Section Final.
 
   Local Abbreviation W := (f + e + 1).
 
-  Lemma pipe_info : forall negB rm a b,
-    evalLetExpr (pipeInfoOf false e f xlen type (reqA e f xlen (opAdd negB) rm a b Zmod.zero Zmod.zero)) =
-    (opAdd negB ,, (Zmod.zero ,, (rm ,, (a ,, (evalExpr (flipSign e f type (And [ConstBool true; ConstBool negB]) b) ,,
+  Lemma fma_info : forall negB rm a b,
+    evalLetExpr (fmaInfoOf false e f xlen type (reqA e f xlen (opAdd negB) rm a b Zmod.zero Zmod.zero)) =
+    (true ,, (false ,, (rm ,, (a ,, (evalExpr (flipSign e f type (And [ConstBool true; ConstBool negB]) b) ,,
       (evalExpr (flipSign e f type (And [ConstBool false; ConstBool false]) Zmod.zero) ,,
       (evalLetExpr (fpUnpack false e f type a) ,,
       (evalLetExpr (fpUnpack false e f type (evalExpr (flipSign e f type (And [ConstBool true; ConstBool negB]) b))) ,,
@@ -811,32 +813,37 @@ Section Final.
       (false ,, tt)))))))))).
   Proof. intros; exact eq_refl. Qed.
 
-  Lemma pipe_finish_res : forall negB (x : bits xlen) rm a b2 c2 ua ub uc np prod,
-    (evalLetExpr (pipeFinishCore false e f xlen wlen type
-       (opAdd negB ,, (x ,, (rm ,, (a ,, (b2 ,, (c2 ,, (ua ,, (ub ,, (uc ,, (np ,, tt)))))))))) prod)) @% "res" =
+  Lemma fma_finish_res : forall (m : bool) rm a b2 c2 ua ub uc np prod,
+    (evalLetExpr (fmaFinishCore false e f type
+       (true ,, (m ,, (rm ,, (a ,, (b2 ,, (c2 ,, (ua ,, (ub ,, (uc ,, (np ,, tt)))))))))) prod)) @% "res" =
     (evalLetExpr (addCore false e f type rm a b2 ua ub)).(Fst).
   Proof. intros; exact eq_refl. Qed.
 
-  Lemma pipe_finish_flags : forall negB (x : bits xlen) rm a b2 c2 ua ub uc np prod,
-    (evalLetExpr (pipeFinishCore false e f xlen wlen type
-       (opAdd negB ,, (x ,, (rm ,, (a ,, (b2 ,, (c2 ,, (ua ,, (ub ,, (uc ,, (np ,, tt)))))))))) prod)) @% "flags" =
+  Lemma fma_finish_flags : forall (m : bool) rm a b2 c2 ua ub uc np prod,
+    (evalLetExpr (fmaFinishCore false e f type
+       (true ,, (m ,, (rm ,, (a ,, (b2 ,, (c2 ,, (ua ,, (ub ,, (uc ,, (np ,, tt)))))))))) prod)) @% "flags" =
     (evalLetExpr (addCore false e f type rm a b2 ua ub)).(Snd).(Fst).
   Proof. intros; exact eq_refl. Qed.
 
-  Lemma compute_pipe : forall negB rm a b,
-    evalLetExpr (fpuComputeRef e f xlen wlen type (reqA e f xlen (opAdd negB) rm a b Zmod.zero Zmod.zero)) =
-    evalLetExpr (pipeSpec false e f xlen wlen type (reqA e f xlen (opAdd negB) rm a b Zmod.zero Zmod.zero)).
+  Lemma compute_fma_res : forall negB rm a b,
+    (evalLetExpr (fpuComputeRef e f xlen wlen type (reqA e f xlen (opAdd negB) rm a b Zmod.zero Zmod.zero))) @% "res" =
+    (evalLetExpr (fmaSpec false e f xlen type (reqA e f xlen (opAdd negB) rm a b Zmod.zero Zmod.zero))) @% "res".
+  Proof. intros; exact eq_refl. Qed.
+
+  Lemma compute_fma_flags : forall negB rm a b,
+    (evalLetExpr (fpuComputeRef e f xlen wlen type (reqA e f xlen (opAdd negB) rm a b Zmod.zero Zmod.zero))) @% "flags" =
+    (evalLetExpr (fmaSpec false e f xlen type (reqA e f xlen (opAdd negB) rm a b Zmod.zero Zmod.zero))) @% "flags".
   Proof. intros; exact eq_refl. Qed.
 
   Lemma core_res : forall negB rm a b,
     (evalLetExpr (fpuComputeRef e f xlen wlen type (reqA e f xlen (opAdd negB) rm a b Zmod.zero Zmod.zero))) @% "res" =
     (addCoreT e f negB rm a b).(Fst).
-  Proof. intros. rewrite compute_pipe. unfold pipeSpec. cbn [evalLetExpr]. rewrite pipe_info. apply pipe_finish_res. Qed.
+  Proof. intros. rewrite compute_fma_res. unfold fmaSpec. cbn [evalLetExpr]. rewrite fma_info. apply fma_finish_res. Qed.
 
   Lemma core_flags : forall negB rm a b,
     (evalLetExpr (fpuComputeRef e f xlen wlen type (reqA e f xlen (opAdd negB) rm a b Zmod.zero Zmod.zero))) @% "flags" =
     (addCoreT e f negB rm a b).(Snd).(Fst).
-  Proof. intros. rewrite compute_pipe. unfold pipeSpec. cbn [evalLetExpr]. rewrite pipe_info. apply pipe_finish_flags. Qed.
+  Proof. intros. rewrite compute_fma_flags. unfold fmaSpec. cbn [evalLetExpr]. rewrite fma_info. apply fma_finish_flags. Qed.
 
   Theorem fadd_flocq_holds : fadd_flocq e f xlen wlen Hf Hpe.
   Proof.

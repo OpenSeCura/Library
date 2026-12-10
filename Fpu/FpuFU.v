@@ -24,21 +24,30 @@
  * - `fuAccepts pkt`: which packets the FU executes (used for routing at issue);
  * - `fuCanEnq` / `fuEnq` / `fuFirst` / `fuDeq` and internal rules `fuRules`.
  *
- * FUs built here, for the FPU's own format `F` (all execute exactly the spec's algorithm):
- * - `pipeFU`: `stagedPipe` running the pipe unit of `ImplFpuUnits.v` (every op except DIV,
- *   SQRT and the narrow conversions);
- * - `divFU`, `sqrtFU`: `stagedIter` running the divide / square-root units;
- * - `cvtFU`: the narrow conversions (`cvtN` family; only if `narrow` is not empty),
- *   computed at enqueue into a 1-entry output FIFO.
- * Each unit is wrapped with the metadata `{rd, wf}` (destination, "writes an f register"), which
- * travels with the operation (`withMeta*`).
+ * FUs built here, for the FPU's own format `F` (all execute exactly the spec's algorithm).
+ * Every FU's result goes to an f register:
+ * - `pipeFU`: the FMA pipe (`add`, `mul`, `fma`): `stagedPipe` running the multiplier of the
+ *   pipe unit of `ImplFpuUnits.v`, then a register holding the aligned sum (`plMid`), which is
+ *   normalised and rounded at write-back (`plPost`);
+ * - `quickFU`: the quick f-result unit (`minmax`, `sgnj`, `cvtIF`, `round`, and the narrow
+ *   conversions `cvtN` whose `nidx` names an entry of `narrow`), computed at enqueue into a
+ *   1-entry output FIFO;
+ * - `dsFU`: `stagedIter` running the divide / square-root unit (`div`, `sqrt`).
+ * The staged units are wrapped with the metadata `{rd, wf}` (destination, "writes an f
+ * register"), which travels with the operation (`withMeta*`).
  *
- * `fpuFUs` is the standard FU list.  See `Proof/FpuFUProof.v` for the FU correctness theorems.
+ * The operations whose result goes to an integer register (`cvtFI`, `cmp`, `fclass`) are not
+ * executed by an FU: `intOutOfT` computes their result and flags combinationally, and the FPU
+ * (`ImplFpu.v`) calls it from `intCompRule`, on the operation latched at issue.
+ *
+ * `fpuFUs` is the standard FU list.  See `Proof/FpuFUProof.v` for the correctness theorems.
  *)
 
 From Stdlib Require Import String List ZArith Zmod Lia.
 From Guru Require Import Primitives Library Syntax Combinators Notations Composition.
-From Fpu Require Import FpUtil FpCore IntMul ImplStaged ImplFpuUnits FpuArch SpecFpu.
+From Common Require Import IntMul ImplStaged.
+From Common Require Import Util.
+From Fpu Require Import FpCore ImplFpuUnits FpuArch SpecFpu.
 
 Unset Implicit Arguments.
 
@@ -100,9 +109,16 @@ Section FUs.
     Variable ty : Kind -> Type.
 
     (* Operation family tests (routing). *)
-    Definition isDivP  (pkt : ty PktK) : Expr ty Bool := (##pkt`"op") `? "div".
-    Definition isSqrtP (pkt : ty PktK) : Expr ty Bool := (##pkt`"op") `? "sqrt".
-    Definition isCvtNP (pkt : ty PktK) : Expr ty Bool := (##pkt`"op") `? "cvtN".
+    Definition isAddP    (pkt : ty PktK) : Expr ty Bool := (##pkt`"op") `? "add".
+    Definition isMulP    (pkt : ty PktK) : Expr ty Bool := (##pkt`"op") `? "mul".
+    Definition isFmaP    (pkt : ty PktK) : Expr ty Bool := (##pkt`"op") `? "fma".
+    Definition isDivP    (pkt : ty PktK) : Expr ty Bool := (##pkt`"op") `? "div".
+    Definition isSqrtP   (pkt : ty PktK) : Expr ty Bool := (##pkt`"op") `? "sqrt".
+    Definition isMinmaxP (pkt : ty PktK) : Expr ty Bool := (##pkt`"op") `? "minmax".
+    Definition isSgnjP   (pkt : ty PktK) : Expr ty Bool := (##pkt`"op") `? "sgnj".
+    Definition isCvtIFP  (pkt : ty PktK) : Expr ty Bool := (##pkt`"op") `? "cvtIF".
+    Definition isRoundP  (pkt : ty PktK) : Expr ty Bool := (##pkt`"op") `? "round".
+    Definition isCvtNP   (pkt : ty PktK) : Expr ty Bool := (##pkt`"op") `? "cvtN".
 
     (* The narrow-conversion options of a packet. *)
     Definition cvtNOf (pkt : ty PktK) : Expr ty (CvtNOptK narrow) := (##pkt`"op") `! "cvtN".
@@ -166,73 +182,138 @@ Section FUs.
    * The fus
    * --------------------------------------------------------------------------- *)
 
-  Definition resId (ty : Kind -> Type) (o : ty (FpResK e f xlen)) : Expr ty (FpResK e f xlen) := #o.
   Definition resOut (ty : Kind -> Type) (o : ty (FpOutK e f)) : Expr ty (FpResK e f xlen) := fpRes e f xlen ty o.
 
   Section PipeFU.
     Variable mul_stages mul_bps : nat.
-    Local Abbreviation SK := (PipeStateK e f xlen (mul_stages * mul_bps)).
+    Local Abbreviation SK := (PipeStateK e f (mul_stages * mul_bps)).
+    Local Abbreviation SKM := (WithMetaK SK).
+    (* What is registered between the two finish steps. *)
+    Local Abbreviation MK := (WithMetaK (FmaMidK e f)).
 
     Definition plInit := withMetaInit SK (pipeInit e f xlen mul_stages mul_bps).
-    Definition plStep := withMetaStep SK (pipeStep e f xlen mul_stages mul_bps).
-    Definition plFinish := withMetaFinish SK (FpResK e f xlen) (pipeFinish e f xlen wlen mul_stages mul_bps) resId.
+    Definition plStep := withMetaStep SK (pipeStep e f mul_stages mul_bps).
+    Definition plFinish := withMetaFinish SK (FpOutK e f) (pipeFinish e f mul_stages mul_bps) resOut.
+
+    (* The finish in two steps: `plMid` out of the last multiplier stage, `plPost` at write-back. *)
+    Definition plMid (ty : Kind -> Type) (s : ty SKM) : LetExpr ty MK :=
+      LetE cur : SK            <- ##s`"st" ;
+      LETE mid : FmaMidK e f   <- pipeMid e f mul_stages mul_bps ty cur ;
+      RetE (STRUCT { "meta" ::= ##s`"meta" ; "st" ::= #mid } : Expr ty MK).
+    Definition plPost := withMetaFinish (FmaMidK e f) (FpOutK e f) (pipePost e f) resOut.
+
+    (* The multiplier pipeline, then the register between the two finish steps. *)
+    Definition pipeTree : Tree Elem :=
+      Node "fma" [ stagedPipeTree SKM mul_stages ; fifoTree 1 MK ].
+
+    (* Out of the last multiplier stage: alignment and addition, into the register. *)
+    Definition pipeXfer (ty : Kind -> Type) : Action ty pipeTree (Bit 0) :=
+      LetA h    : Option MK <- liftAction child0Path (stagedPipeFirst SKM MK mul_stages plMid ty) ;
+      LetA full : Bool      <- liftAction child1Path (@isFull 1 MK ty) ;
+      If (And [ #h`"valid" ; Not #full ]) Then (
+        Let m : MK <- #h`"data" ;
+        LetA _ : Bit 0 <- liftAction child1Path (@enq 1 MK ty m) ;
+        liftAction child0Path (stagedPipeDeq SKM mul_stages ty)
+      ) Else Retv ;
+      Retv.
+
+    Definition pipeFirst (ty : Kind -> Type) : Action ty pipeTree (Option FUOutK) :=
+      LetA o : Option MK <- liftAction child1Path (@first 1 MK ty) ;
+      Let m  : MK        <- #o`"data" ;
+      LetL r : FUOutK    <- plPost ty m ;
+      Return (STRUCT { "data" ::= #r ; "valid" ::= #o`"valid" } : Expr ty (Option FUOutK)).
 
     Definition pipeFU : FU := {|
-      fuTree    := stagedPipeTree (WithMetaK SK) mul_stages ;
-      fuAccepts := fun ty pkt =>
-        And [ Not (isDivP ty pkt) ; Not (isSqrtP ty pkt) ; Not (isCvtNP ty pkt) ] ;
-      fuCanEnq  := fun ty => stagedPipeCanEnq (WithMetaK SK) mul_stages ty ;
-      fuEnq     := fun ty inp => @stagedPipeEnq FUInK (WithMetaK SK) mul_stages plInit ty inp ;
-      fuFirst   := fun ty => stagedPipeFirst (WithMetaK SK) FUOutK mul_stages plFinish ty ;
-      fuDeq     := fun ty => stagedPipeDeq (WithMetaK SK) mul_stages ty ;
-      fuRules   := fun ty => stagedPipeAllStageRules (WithMetaK SK) mul_stages plStep ty
+      fuTree    := pipeTree ;
+      fuAccepts := fun ty pkt => Or [ isAddP ty pkt ; isMulP ty pkt ; isFmaP ty pkt ] ;
+      fuCanEnq  := fun ty => liftAction child0Path (stagedPipeCanEnq SKM mul_stages ty) ;
+      fuEnq     := fun ty inp => liftAction child0Path (@stagedPipeEnq FUInK SKM mul_stages plInit ty inp) ;
+      fuFirst   := pipeFirst ;
+      fuDeq     := fun ty => liftAction child1Path (@deq 1 MK ty) ;
+      fuRules   := fun ty =>
+        (map (fun r => liftAction child0Path r) (stagedPipeAllStageRules SKM mul_stages plStep ty)
+         ++ [ pipeXfer ty ])%list
     |}.
   End PipeFU.
 
-  Section DivFU.
-    Local Abbreviation SK := (DivStateK e f).
+  (* Divide and square root: one iterative unit on shared registers. *)
+  Section DsFU.
+    Local Abbreviation SK := (DsStateK e f).
     Local Abbreviation n := (divSteps f).
 
-    Definition dlSteps (ty : Kind -> Type) (_ : ty FUInK) : LetExpr ty (Bit (iterStepsSz n)) :=
+    Definition dsSteps (ty : Kind -> Type) (_ : ty FUInK) : LetExpr ty (Bit (iterStepsSz n)) :=
       RetE (Const ty (Bit (iterStepsSz n)) (bits.of_Z (iterStepsSz n) (Z.of_nat n))).
-    Definition dlInit := withMetaInit SK (divInit e f xlen).
-    Definition dlStep := withMetaStep SK (divStep e f).
-    Definition dlFinish := withMetaFinish SK (FpOutK e f) (divFinish e f) resOut.
+    Definition dsInitL := withMetaInit SK (dsInit e f xlen).
+    Definition dsStepL := withMetaStep SK (dsStep e f).
+    Definition dsFinishL := withMetaFinish SK (FpOutK e f) (dsFinish e f) resOut.
 
-    Definition divFU : FU := {|
+    Definition dsFU : FU := {|
       fuTree    := stagedIterTree (WithMetaK SK) n ;
-      fuAccepts := fun ty pkt => isDivP ty pkt ;
+      fuAccepts := fun ty pkt => Or [ isDivP ty pkt ; isSqrtP ty pkt ] ;
       fuCanEnq  := fun ty => stagedIterCanEnq (WithMetaK SK) n ty ;
-      fuEnq     := fun ty inp => @stagedIterEnq FUInK (WithMetaK SK) n dlSteps dlInit ty inp ;
-      fuFirst   := fun ty => stagedIterFirst (WithMetaK SK) FUOutK n dlFinish ty ;
+      fuEnq     := fun ty inp => @stagedIterEnq FUInK (WithMetaK SK) n dsSteps dsInitL ty inp ;
+      fuFirst   := fun ty => stagedIterFirst (WithMetaK SK) FUOutK n dsFinishL ty ;
       fuDeq     := fun ty => stagedIterDeq (WithMetaK SK) n ty ;
-      fuRules   := fun ty => [ stagedIterStep (WithMetaK SK) n dlStep ty ]
+      fuRules   := fun ty => [ stagedIterStep (WithMetaK SK) n dsStepL ty ]
     |}.
-  End DivFU.
+  End DsFU.
 
-  Section SqrtFU.
-    Local Abbreviation SK := (SqrtStateK e f).
-    Local Abbreviation n := (sqrtSteps f).
-
-    Definition slSteps (ty : Kind -> Type) (_ : ty FUInK) : LetExpr ty (Bit (iterStepsSz n)) :=
-      RetE (Const ty (Bit (iterStepsSz n)) (bits.of_Z (iterStepsSz n) (Z.of_nat n))).
-    Definition slInit := withMetaInit SK (sqrtInit true e f xlen).
-    Definition slStep := withMetaStep SK (sqrtStep e f).
-    Definition slFinish := withMetaFinish SK (FpOutK e f) (sqrtFinish true e f) resOut.
-
-    Definition sqrtFU : FU := {|
-      fuTree    := stagedIterTree (WithMetaK SK) n ;
-      fuAccepts := fun ty pkt => isSqrtP ty pkt ;
-      fuCanEnq  := fun ty => stagedIterCanEnq (WithMetaK SK) n ty ;
-      fuEnq     := fun ty inp => @stagedIterEnq FUInK (WithMetaK SK) n slSteps slInit ty inp ;
-      fuFirst   := fun ty => stagedIterFirst (WithMetaK SK) FUOutK n slFinish ty ;
-      fuDeq     := fun ty => stagedIterDeq (WithMetaK SK) n ty ;
-      fuRules   := fun ty => [ stagedIterStep (WithMetaK SK) n slStep ty ]
-    |}.
-  End SqrtFU.
+  (* The narrow conversions, sharing what is common to the formats.
+   * - Narrow to own: each format unpacks its operand and extends it to the own format's widths
+   *   by wiring (`cvtFromPre`); the selected one is rebiased by one adder (`cvtWideFin`) and
+   *   rounded by one `cvtPost`.  This needs every narrow format to be no wider than the own.
+   * - Own to narrow: the operand is unpacked once; each format rounds it to its own width
+   *   (`cvtToOut`). *)
+  Definition NarrowOutK : Kind := STRUCT_TYPE { "res" :: Bit flen ; "flags" :: Bit 5 }.
+  Definition CvtSelK : Kind := STRUCT_TYPE { "p" :: CvtWideK e f ; "n" :: NarrowOutK }.
 
   Section CvtFU.
     Variable ty : Kind -> Type.
+
+    Definition cvtFromPre (G : FpFmt) (a : ty (Bit flen)) : LetExpr ty (CvtWideK e f) :=
+      LetE ag : Bit (fmtW G)                 <- fpUnbox F ty G a ;
+      LETE ug : FpUnpK (fmtE G) (fmtF G)     <- fpUnpack true (fmtE G) (fmtF G) ty ag ;
+      cvtWiden true (fmtE G) (fmtF G) e f ty ug.
+
+    (* A narrow result, boxed into a register. *)
+    Definition boxOut (G : FpFmt) (o : ty (FpOutK (fmtE G) (fmtF G))) : LetExpr ty NarrowOutK :=
+      LetE r : Bit (fmtW G) <- ##o`"res" ;
+      RetE (STRUCT { "res" ::= fpBox F ty G (#r) ; "flags" ::= ##o`"flags" } : Expr ty NarrowOutK).
+
+    Definition cvtToOut (G : FpFmt) (rm : ty (Bit 3)) (ua : ty (FpUnpK e f)) : LetExpr ty NarrowOutK :=
+      LETE p : CvtPreK (fmtE G) (fmtF G) <- cvtPre true e f (fmtE G) (fmtF G) ty ua ;
+      LETE o : FpOutK (fmtE G) (fmtF G)  <- cvtPost true (fmtE G) (fmtF G) ty rm p ;
+      boxOut G o.
+
+    (* Select the narrow format `nidx` (entries from position `k` on). *)
+    Fixpoint cvtSel (rm : ty (Bit 3)) (a : ty (Bit flen)) (ua : ty (FpUnpK e f)) (nidx : ty (Bit (NIdxSz narrow)))
+      (gs : list FpFmt) (k : nat) (acc : ty CvtSelK) : LetExpr ty CvtSelK :=
+      match gs with
+      | nil => RetE (#acc)
+      | G :: rest =>
+          LETE p    : CvtWideK e f <- cvtFromPre G a ;
+          LETE n    : NarrowOutK  <- cvtToOut G rm ua ;
+          LetE acc' : CvtSelK     <- ITE (Eq (#nidx) (cst (NIdxSz narrow) (Z.of_nat k)))
+                                         (STRUCT { "p" ::= #p ; "n" ::= #n } : Expr ty CvtSelK) (#acc) ;
+          cvtSel rm a ua nidx rest (S k) acc'
+      end.
+
+    (* The result from the selected format's values: round to the own format, or take the
+     * narrow result. *)
+    Definition cvtFinE (toN : ty Bool) (oF : ty (FpOutK e f)) (n : ty NarrowOutK) : Expr ty (FpuResK F xlen) :=
+      STRUCT {
+        "res"     ::= ITE (#toN) (##n`"res") (##oF`"res") ;
+        "xres"    ::= @cst ty xlen 0 ;
+        "flags"   ::= ITE (#toN) (##n`"flags") (##oF`"flags") ;
+        "writesF" ::= Const ty Bool true
+      }.
+
+    Definition cvtFin (toN : ty Bool) (rm : ty (Bit 3)) (sel : ty CvtSelK) : LetExpr ty (FpuResK F xlen) :=
+      LetE w  : CvtWideK e f <- ##sel`"p" ;
+      LetE n  : NarrowOutK   <- ##sel`"n" ;
+      LETE p  : CvtPreK e f  <- cvtWideFin e f ty w ;
+      LETE oF : FpOutK e f   <- cvtPost true e f ty rm p ;
+      RetE (cvtFinE toN oF n).
 
     Definition cvtOut (inp : ty FUInK) : LetExpr ty FUOutK :=
       LetE pkt  : PktK                <- ##inp`"pkt" ;
@@ -242,23 +323,54 @@ Section FUs.
       LetE nidx : Bit (NIdxSz narrow) <- ##pN`"nidx" ;
       LetE rm   : Bit 3               <- ##inp`"rm" ;
       LetE a    : Bit flen            <- ##inp`"a" ;
-      LetE r0   : FpuResK F xlen   <- FpuRes0 F xlen ty ;
-      LETE r    : FpuResK F xlen   <- narrowSel true F xlen narrow ty toN rm a nidx narrow 0 r0 ;
+      LETE ua   : FpUnpK e f          <- fpUnpack true e f ty a ;
+      LetE s0   : CvtSelK             <- Const ty CvtSelK (getDefault CvtSelK) ;
+      LETE sel  : CvtSelK             <- cvtSel rm a ua nidx narrow 0 s0 ;
+      LETE r    : FpuResK F xlen      <- cvtFin toN rm sel ;
       RetE (STRUCT { "rd" ::= ##pkt`"rd" ; "res" ::= #r } : Expr ty FUOutK).
   End CvtFU.
 
-  Definition cvtFU : FU := {|
+  (* The quick f-result unit: a narrow conversion, or a quick op in the own format. *)
+  Section QuickFU.
+    Variable ty : Kind -> Type.
+
+    Definition quickOut (inp : ty FUInK) : LetExpr ty FUOutK :=
+      LetE pkt : PktK            <- ##inp`"pkt" ;
+      LETE n   : FUOutK          <- cvtOut ty inp ;
+      LETE req : FpReqK e f xlen <- reqOf ty inp ;
+      LETE q   : FpOutK e f      <- quickFSpec true e f xlen wlen ty req ;
+      LetE m   : FUOutK          <- STRUCT {
+        "rd"  ::= ##pkt`"rd" ;
+        "res" ::= STRUCT { "res" ::= ##q`"res" ; "xres" ::= @cst ty xlen 0 ;
+                           "flags" ::= ##q`"flags" ; "writesF" ::= Const ty Bool true } } ;
+      RetE (ITE (isCvtNP ty pkt) (#n) (#m)).
+  End QuickFU.
+
+  Definition quickFU : FU := {|
     fuTree    := fifoTree 1 FUOutK ;
-    fuAccepts := fun ty pkt => And [ isCvtNP ty pkt ; nidxOk ty pkt ] ;
+    fuAccepts := fun ty pkt =>
+      Or [ isMinmaxP ty pkt ; isSgnjP ty pkt ; isCvtIFP ty pkt ; isRoundP ty pkt ;
+           And [ isCvtNP ty pkt ; nidxOk ty pkt ] ] ;
     fuCanEnq  := fun ty => (LetA full : Bool <- @isFull 1 FUOutK ty ; Return (Not #full)) ;
-    fuEnq     := fun ty inp => (LetL o : FUOutK <- cvtOut ty inp ; @enq 1 FUOutK ty o) ;
+    fuEnq     := fun ty inp => (LetL o : FUOutK <- quickOut ty inp ; @enq 1 FUOutK ty o) ;
     fuFirst   := fun ty => @first 1 FUOutK ty ;
     fuDeq     := fun ty => @deq 1 FUOutK ty ;
     fuRules   := fun ty => []
   |}.
 
-  (* The standard FUs: pipe (multiplier with `mul_stages` stages of `mul_bps` bits), divide,
-   * square root, and the narrow-conversion FU if there are narrow formats. *)
+  (* The result and flags of an operation whose result goes to an integer register, from what
+   * such an operation reads: operation, rounding mode, two operands.  The conversion is the
+   * one-shifter `fpToIntH` of `ImplFpuUnits.v`.  (`Proof/FpuFUProof.v` relates it to the core's
+   * `toIntSpec` through `intOutOf`.) *)
+  Definition intOutOfT (ty : Kind -> Type) (op : ty (FpuOpK narrow)) (rm : ty (Bit 3)) (a b : ty (Bit flen))
+    : LetExpr ty (IntOutK xlen) :=
+    LETE od : FpOpDK         <- decodeOp narrow ty op ;
+    LETE ua : FpUnpK e f     <- fpUnpack true e f ty a ;
+    LETE ub : FpUnpK e f     <- fpUnpack true e f ty b ;
+    toIntCoreH e f xlen wlen ty od rm a b ua ub.
+
+  (* The standard FUs: the FMA pipe (multiplier with `mul_stages` stages of `mul_bps` bits), the
+   * quick f-result unit, the divide / square-root unit. *)
   Definition fpuFUs (mul_stages mul_bps : nat) : list FU :=
-    [ pipeFU mul_stages mul_bps ; divFU ; sqrtFU ] ++ (match narrow with nil => [] | _ => [ cvtFU ] end).
+    [ pipeFU mul_stages mul_bps ; quickFU ; dsFU ].
 End FUs.

@@ -19,18 +19,25 @@
  *
  * The ghost `g` lists, in program (issue) order, the operations the impl has accepted since a
  * base spec state `sigma`:
- *   `EExec x i done`   an FP instruction with fu input `x` (operands read at issue), fu `i`;
- *                      `done` once its result has left the fu;
+ *   `EExec x i done`   an f-result instruction with fu input `x` (operands read at issue),
+ *                      fu `i`; `done` once its result has left the fu;
+ *   `EInt x ph`        an integer-result instruction with input `x`: latched (`IStaged`: not
+ *                      computed yet, its flags are still owed), queued (`IQueued`: computed,
+ *                      flags applied, result in the queue), or collected by the parent (`IColl`);
  *   `ELoad rd ov`      an FP load to `rd` (`ov = None` until the data arrives);
  *   `EWrite rd v`, `EFrm v`, `EFflags v`, `EFcsr v`, `EFs v`   writes.
  * `entrySem e s` is the spec effect of `e`; `tau = foldSem g sigma` replays the whole ghost: it
  * is the spec state with every accepted operation applied.
  *
  * `RelC g A p lp ib Ls sigma` (impl arch state `A`, scoreboard `p` / `lp` / `ib`, fus `Ls`):
- * - every recorded operand is what the spec would read at that point (`Cons`);
- * - impl registers that are not busy equal `tau`'s; `frm`, `fs` equal `tau`'s; `fflags` of `tau`
- *   is the impl's ORed with the flags of the pending operations;
- * - `pend` / `lpend` / `intBusy` are exactly the pending FP writers / loads / integer operations;
+ * - every recorded operand that the operation reads is what the spec would read at that point
+ *   (`Cons`, `readEq`); an operand it does not read may be stale, and does not affect the result;
+ * - impl registers with no f-result operation in flight equal `tau`'s (a register reserved by a
+ *   load keeps its value in both until the fill); `frm`, `fs` equal `tau`'s; `fflags` of `tau`
+ *   is the impl's ORed with the flags of the pending f-result operations and of the latched
+ *   integer-result operation;
+ * - `pend` / `lpend` are exactly the pending FP writers / loads; the uncollected integer-result
+ *   operations are, in issue order, the results in the queue and then the latched one (`IntRel`);
  * - fu `i` holds the pending operations routed to it, oldest first;
  * - a pending writer of `r` is followed by no write or read of `r` (`NLT`).
  *
@@ -40,7 +47,8 @@
 
 From Stdlib Require Import String List ZArith Zmod Zmod.Bits Lia Bool Arith.
 From Guru Require Import Primitives Library Syntax Combinators Notations Semantics Composition Theorems HelperLemmas.
-From Fpu Require Import FpUtil FpCore FpuArch SpecFpu FpuFU ImplFpu.
+From Common Require Import Util.
+From Fpu Require Import FpCore FpuArch SpecFpu FpuFU ImplFpu.
 From Fpu Require Import FpuArchLemmas SpecFpuLemmas FpuFUProof BitVecLemmas ImplFpuLemmas.
 
 Unset Implicit Arguments.
@@ -59,6 +67,8 @@ Section RelFpu.
   Variable xlen wlen : Z.
   Local Abbreviation flen := (fmtW F).
   Variable narrow : list FpFmt.
+  Local Abbreviation ISK := (IntStK (fmtW F) narrow).
+  Variable nint : nat.
 
   Local Abbreviation InK := (FUInK F xlen narrow).
   Local Abbreviation St := (ArchSt flen).
@@ -67,6 +77,9 @@ Section RelFpu.
    * 1. GHOST ENTRIES AND THEIR SEMANTICS
    * =========================================================================== *)
 
+  (* The phase of an integer-result operation. *)
+  Inductive IntPh := IStaged | IQueued | IColl.
+
   Inductive Entry :=
   | EExec (x : type InK) (fu : nat) (done : bool)
   | ELoad (rd : bits FprIdxSz) (ov : option (bits flen))
@@ -74,7 +87,8 @@ Section RelFpu.
   | EFrm (v : bits 3)
   | EFflags (v : bits 5)
   | EFcsr (v : bits 8)
-  | EFs (v : bits 2).
+  | EFs (v : bits 2)
+  | EInt (x : type InK) (ph : IntPh).
 
   Definition resOf (x : type InK) : type (FpuResK F xlen) := (fuSpec F xlen wlen narrow x) @% "res".
   Definition rdOf (x : type InK) : bits FprIdxSz := pktRd (x @% "pkt").
@@ -90,14 +104,37 @@ Section RelFpu.
     | EFflags v => fflagsWriteSem F s v
     | EFcsr v => fcsrWriteSem F s v
     | EFs v => fsWriteSem F s v
+    | EInt x _ => archSetFs flen (archSetFflags flen s (Zmod.or (archFflags flen s) ((resOf x) @% "flags"))) dirtyZ
     end.
 
   Definition foldSem (g : list Entry) (s : St) : St := fold_left (fun s e => entrySem e s) g s.
 
-  (* The recorded operands are those the spec reads. *)
+  (* An input with the operands its operation does not read set to zero. *)
+  Definition maskInp (x : type InK) : type InK :=
+    (x @% "pkt" ,, (x @% "rm" ,,
+     (maskV F (usesRs1 narrow (x @% "pkt")) (x @% "a") ,,
+     (maskV F (usesRs2 narrow (x @% "pkt")) (x @% "b") ,,
+     (maskV F (usesRs3 narrow (x @% "pkt")) (x @% "c") ,, (x @% "x" ,, tt)))))).
+
+  (* Two inputs that agree on everything the operation reads. *)
+  Definition readEq (x y : type InK) : Prop := maskInp x = maskInp y.
+
+  (* They have the same result. *)
+  Lemma resOf_readEq : forall x y, readEq x y -> resOf x = resOf y.
+  Proof.
+    intros x y H; unfold resOf, fuSpec; cbn [Fst Snd].
+    rewrite (execResOf_mask F xlen wlen narrow true (x @% "pkt")), (execResOf_mask F xlen wlen narrow true (y @% "pkt")).
+    exact (f_equal (fun m : type InK =>
+             execResOf true F xlen wlen narrow (m @% "pkt") (m @% "rm") (m @% "a") (m @% "b") (m @% "c") (m @% "x")) H).
+  Qed.
+
+  Lemma pkt_readEq : forall x y, readEq x y -> x @% "pkt" = y @% "pkt".
+  Proof. intros x y H; exact (f_equal (fun m : type InK => m @% "pkt") H). Qed.
+
+  (* The recorded operands that the operation reads are those the spec reads. *)
   Definition entryOk (s : St) (e : Entry) : Prop :=
     match e with
-    | EExec x _ _ => x = inpOf F xlen narrow s (x @% "pkt") (x @% "x")
+    | EExec x _ _ | EInt x _ => readEq x (inpOf F xlen narrow s (x @% "pkt") (x @% "x"))
     | _ => True
     end.
 
@@ -122,7 +159,10 @@ Section RelFpu.
     end.
   Definition readsR (e : Entry) (r : bits FprIdxSz) : bool :=
     match e with
-    | EExec x _ _ => Zmod.eqb (pktRs1 (x @% "pkt")) r || Zmod.eqb (pktRs2 (x @% "pkt")) r || Zmod.eqb (pktRs3 (x @% "pkt")) r
+    | EExec x _ _ | EInt x _ =>
+        (usesRs1 narrow (x @% "pkt") && Zmod.eqb (pktRs1 (x @% "pkt")) r) ||
+        (usesRs2 narrow (x @% "pkt") && Zmod.eqb (pktRs2 (x @% "pkt")) r) ||
+        (usesRs3 narrow (x @% "pkt") && Zmod.eqb (pktRs3 (x @% "pkt")) r)
     | _ => false
     end.
 
@@ -136,11 +176,95 @@ Section RelFpu.
     | e :: rest => (forall r, pendW e r = true -> cleanFor r rest) /\ NLT rest
     end.
 
-  Definition isPendInt (e : Entry) : bool :=
-    match e with EExec x _ false => negb (wfX x) | _ => false end.
+  (* The integer results not collected yet, oldest first. *)
+  Definition intEntS (x : type InK) : type (IntEntK xlen) := (rdOf x ,, ((resOf x) @% "xres" ,, tt)).
+
+  Definition intEnts (e : Entry) : list (type (IntEntK xlen)) :=
+    match e with
+    | EInt x IColl => []
+    | EInt x _ => [intEntS x]
+    | _ => []
+    end.
+
+  Definition iqOf (g : list Entry) : list (type (IntEntK xlen)) := flat_map intEnts g.
+
+  Lemma iqOf_app : forall g1 g2, iqOf (g1 ++ g2) = iqOf g1 ++ iqOf g2.
+  Proof. intros; apply flat_map_app. Qed.
 
   Definition flagsE (e : Entry) : bits 5 :=
-    match e with EExec x _ false => (resOf x) @% "flags" | _ => Zmod.zero end.
+    match e with
+    | EExec x _ false => (resOf x) @% "flags"
+    | EInt x IStaged => (resOf x) @% "flags"
+    | _ => Zmod.zero
+    end.
+
+  (* The uncollected integer-result operations, in issue order: `true` marks a latched one. *)
+  Definition uncE (e : Entry) : list (bool * type InK) :=
+    match e with
+    | EInt x IStaged => [(true, x)]
+    | EInt x IQueued => [(false, x)]
+    | _ => []
+    end.
+
+  Definition unc (g : list Entry) : list (bool * type InK) := flat_map uncE g.
+
+  Lemma unc_app : forall g1 g2, unc (g1 ++ g2) = unc g1 ++ unc g2.
+  Proof. intros; apply flat_map_app. Qed.
+
+  Lemma unc_mid : forall pre e post, unc (pre ++ e :: post) = unc pre ++ uncE e ++ unc post.
+  Proof. intros; rewrite unc_app; reflexivity. Qed.
+
+  Lemma iqOf_unc : forall g, iqOf g = map (fun bx => intEntS (snd bx)) (unc g).
+  Proof.
+    induction g as [| e g IH]; [reflexivity |].
+    unfold iqOf, unc; cbn [flat_map]; fold (iqOf g) (unc g); rewrite map_app, IH.
+    destruct e as [| | | | | | | x [| |]]; reflexivity.
+  Qed.
+
+  (* The first latched operation. *)
+  Lemma unc_split_staged : forall g qs x ss,
+    unc g = map (pair false) qs ++ (true, x) :: map (pair true) ss ->
+    exists pre post, g = pre ++ EInt x IStaged :: post /\ unc pre = map (pair false) qs /\ unc post = map (pair true) ss.
+  Proof.
+    induction g as [| e g IH]; intros qs x ss H; [destruct qs; discriminate H |].
+    unfold unc in H; cbn [flat_map] in H; fold (unc g) in H.
+    assert (Hskip : uncE e = [] -> exists pre post, e :: g = pre ++ EInt x IStaged :: post /\
+                      unc pre = map (pair false) qs /\ unc post = map (pair true) ss).
+    { intros He; rewrite He in H; destruct (IH _ _ _ H) as [pre [post [-> [Hpre Hpost]]]].
+      exists (e :: pre), post; split; [reflexivity | split; [| exact Hpost]].
+      unfold unc; cbn [flat_map]; fold (unc pre); rewrite He; exact Hpre. }
+    destruct e as [| | | | | | | y [| |]]; try (apply Hskip; reflexivity); cbn [uncE app] in H.
+    - destruct qs as [| q qs]; cbn [map app] in H; [| discriminate H].
+      injection H as <- Hg; exists [], g; split; [reflexivity | split; [reflexivity | exact Hg]].
+    - destruct qs as [| q qs]; cbn [map app] in H; [discriminate H |].
+      injection H as <- Hg; destruct (IH _ _ _ Hg) as [pre [post [-> [Hpre Hpost]]]].
+      exists (EInt y IQueued :: pre), post; split; [reflexivity | split; [| exact Hpost]].
+      unfold unc; cbn [flat_map uncE app map]; fold (unc pre); rewrite Hpre; reflexivity.
+  Qed.
+
+  (* The oldest queued result. *)
+  Lemma unc_split_queued : forall g x rest, unc g = (false, x) :: rest ->
+    exists pre post, g = pre ++ EInt x IQueued :: post /\ unc pre = [] /\ unc post = rest.
+  Proof.
+    induction g as [| e g IH]; intros x rest H; [discriminate H |].
+    unfold unc in H; cbn [flat_map] in H; fold (unc g) in H.
+    assert (Hskip : uncE e = [] -> exists pre post, e :: g = pre ++ EInt x IQueued :: post /\ unc pre = [] /\ unc post = rest).
+    { intros He; rewrite He in H; destruct (IH _ _ H) as [pre [post [-> [Hpre Hpost]]]].
+      exists (e :: pre), post; split; [reflexivity | split; [| exact Hpost]].
+      unfold unc; cbn [flat_map]; fold (unc pre); rewrite He; exact Hpre. }
+    destruct e as [| | | | | | | y [| |]]; try (apply Hskip; reflexivity); cbn [uncE app] in H.
+    - discriminate H.
+    - injection H as <- Hg; exists [], g; split; [reflexivity | split; [reflexivity | exact Hg]].
+  Qed.
+
+  (* No latched operation. *)
+  Lemma unc_nostaged : forall g qs, unc g = map (pair false) qs -> forall x, ~ In (EInt x IStaged) g.
+  Proof.
+    intros g qs H x Hin; destruct (in_split _ _ Hin) as [pre [post ->]].
+    rewrite unc_mid in H; cbn [uncE app] in H.
+    assert (Hi : In (true, x) (map (pair false) qs)) by (rewrite <- H; apply in_or_app; right; left; reflexivity).
+    apply in_map_iff in Hi; destruct Hi as [y [Hy _]]; discriminate Hy.
+  Qed.
 
   Definition pendFlags (g : list Entry) : bits 5 := fold_right (fun e acc => Zmod.or (flagsE e) acc) Zmod.zero g.
 
@@ -207,33 +331,33 @@ Section RelFpu.
     archFrm flen (entrySem e s) =
     match e with EFrm v => v | EFcsr v => evalExpr (TruncMsb 3 5 (Var type (Bit 8) v)) | _ => archFrm flen s end.
   Proof.
-    intros [x i d | rd [v |] | rd v | v | v | v | v] s; cbn [entrySem]; try reflexivity;
+    intros [x i d | rd [v |] | rd v | v | v | v | v | x c] s; cbn [entrySem]; try reflexivity;
       unfold applyRes; destruct ((resOf x) @% "writesF"); reflexivity.
   Qed.
 
   Lemma archFs_entrySem : forall e s,
     archFs flen (entrySem e s) = match e with EFs v => v | _ => dirtyZ end.
   Proof.
-    intros [x i d | rd [v |] | rd v | v | v | v | v] s; cbn [entrySem]; try reflexivity;
+    intros [x i d | rd [v |] | rd v | v | v | v | v | x c] s; cbn [entrySem]; try reflexivity;
       unfold applyRes; destruct ((resOf x) @% "writesF"); reflexivity.
   Qed.
 
   Lemma archFflags_entrySem : forall e s,
     archFflags flen (entrySem e s) =
     match e with
-    | EExec x _ _ => Zmod.or (archFflags flen s) ((resOf x) @% "flags")
+    | EExec x _ _ | EInt x _ => Zmod.or (archFflags flen s) ((resOf x) @% "flags")
     | EFflags v => v
     | EFcsr v => evalExpr (TruncLsb 3 5 (Var type (Bit 8) v))
     | _ => archFflags flen s
     end.
   Proof.
-    intros [x i d | rd [v |] | rd v | v | v | v | v] s; cbn [entrySem]; try reflexivity;
+    intros [x i d | rd [v |] | rd v | v | v | v | v | x c] s; cbn [entrySem]; try reflexivity;
       unfold applyRes; destruct ((resOf x) @% "writesF"); reflexivity.
   Qed.
 
   Lemma archFpr_entrySem_other : forall e s r, writesR e r = false -> archFpr flen (entrySem e s) r = archFpr flen s r.
   Proof.
-    intros [x i d | rd [v |] | rd v | v | v | v | v] s r Hw; cbn [entrySem writesR] in *;
+    intros [x i d | rd [v |] | rd v | v | v | v | v | x c] s r Hw; cbn [entrySem writesR] in *;
       unfold writeSem, frmWriteSem, fflagsWriteSem, fcsrWriteSem, fsWriteSem;
       rewrite ?archFpr_setFs, ?archFpr_setFflags, ?archFpr_setFrm;
       try (apply archFpr_setFpr_other; intros He; subst r; rewrite Zmod.eqb_refl in Hw; discriminate Hw);
@@ -276,7 +400,7 @@ Section RelFpu.
     intros rd e s1 s2 Ha.
     assert (Hfpr : forall r, r <> rd -> archFpr flen (entrySem e s1) r = archFpr flen (entrySem e s2) r).
     { destruct Ha as [_ [_ [_ H4]]].
-      destruct e as [x i d | rd' [v |] | rd' v | v | v | v | v]; cbn [entrySem]; intros r Hr;
+      destruct e as [x i d | rd' [v |] | rd' v | v | v | v | v | x c]; cbn [entrySem]; intros r Hr;
         unfold writeSem, frmWriteSem, fflagsWriteSem, fcsrWriteSem, fsWriteSem;
         rewrite ?archFpr_setFs, ?archFpr_setFflags, ?archFpr_setFrm, ?archFpr_setFpr;
         try (apply H4; exact Hr).
@@ -295,12 +419,48 @@ Section RelFpu.
     unfold foldSem; cbn [fold_left]; apply IH, agreeExcept_entrySem, Ha.
   Qed.
 
+  Lemma maskInp_inpOf : forall (s : St) pkt (x : bits xlen),
+    maskInp (inpOf F xlen narrow s pkt x) =
+    (pkt ,, (rmOf pkt (archFrm flen s) ,,
+     (maskV F (usesRs1 narrow pkt) (archFpr flen s (pktRs1 pkt)) ,,
+     (maskV F (usesRs2 narrow pkt) (archFpr flen s (pktRs2 pkt)) ,,
+     (maskV F (usesRs3 narrow pkt) (archFpr flen s (pktRs3 pkt)) ,, (x ,, tt)))))).
+  Proof. reflexivity. Qed.
+
   Lemma inpOf_agree : forall rd s1 s2 pkt x, agreeExcept rd s1 s2 ->
-    pktRs1 pkt <> rd -> pktRs2 pkt <> rd -> pktRs3 pkt <> rd ->
-    inpOf F xlen narrow s1 pkt x = inpOf F xlen narrow s2 pkt x.
+    (usesRs1 narrow pkt = true -> pktRs1 pkt <> rd) -> (usesRs2 narrow pkt = true -> pktRs2 pkt <> rd) ->
+    (usesRs3 narrow pkt = true -> pktRs3 pkt <> rd) ->
+    readEq (inpOf F xlen narrow s1 pkt x) (inpOf F xlen narrow s2 pkt x).
   Proof.
-    intros rd s1 s2 pkt x [H1 [_ [_ H4]]] Hr1 Hr2 Hr3; unfold inpOf.
-    rewrite H1, (H4 _ Hr1), (H4 _ Hr2), (H4 _ Hr3); reflexivity.
+    intros rd s1 s2 pkt x [H1 [_ [_ H4]]] Hr1 Hr2 Hr3; unfold readEq; rewrite !maskInp_inpOf, H1.
+    destruct (usesRs1 narrow pkt); [rewrite (H4 _ (Hr1 eq_refl)) |];
+      (destruct (usesRs2 narrow pkt); [rewrite (H4 _ (Hr2 eq_refl)) |]);
+      (destruct (usesRs3 narrow pkt); [rewrite (H4 _ (Hr3 eq_refl)) |]); reflexivity.
+  Qed.
+
+  (* A source that is read and is not `r`. *)
+  Lemma readsR_false : forall (pkt : type (FpuPktK narrow)) r,
+    (usesRs1 narrow pkt && Zmod.eqb (pktRs1 pkt) r) || (usesRs2 narrow pkt && Zmod.eqb (pktRs2 pkt) r) ||
+    (usesRs3 narrow pkt && Zmod.eqb (pktRs3 pkt) r) = false ->
+    (usesRs1 narrow pkt = true -> pktRs1 pkt <> r) /\ (usesRs2 narrow pkt = true -> pktRs2 pkt <> r) /\
+    (usesRs3 narrow pkt = true -> pktRs3 pkt <> r).
+  Proof.
+    intros pkt r H; apply orb_false_iff in H; destruct H as [H H3]; apply orb_false_iff in H; destruct H as [H1 H2].
+    repeat split; intros Hu Heq; [rewrite Hu, Heq, Zmod.eqb_refl in H1 | rewrite Hu, Heq, Zmod.eqb_refl in H2 |
+                                  rewrite Hu, Heq, Zmod.eqb_refl in H3]; discriminate.
+  Qed.
+
+  Lemma readsR_intro : forall (pkt : type (FpuPktK narrow)) r,
+    (usesRs1 narrow pkt = true -> pktRs1 pkt <> r) -> (usesRs2 narrow pkt = true -> pktRs2 pkt <> r) ->
+    (usesRs3 narrow pkt = true -> pktRs3 pkt <> r) ->
+    (usesRs1 narrow pkt && Zmod.eqb (pktRs1 pkt) r) || (usesRs2 narrow pkt && Zmod.eqb (pktRs2 pkt) r) ||
+    (usesRs3 narrow pkt && Zmod.eqb (pktRs3 pkt) r) = false.
+  Proof.
+    intros pkt r H1 H2 H3.
+    assert (G : forall (u : bool) (rs : bits FprIdxSz), (u = true -> rs <> r) -> u && Zmod.eqb rs r = false).
+    { intros u rs Hu; destruct u; [| reflexivity]; cbn [andb].
+      destruct (Zmod.eqb_spec rs r) as [E | _]; [exfalso; exact (Hu eq_refl E) | reflexivity]. }
+    rewrite (G _ _ H1), (G _ _ H2), (G _ _ H3); reflexivity.
   Qed.
 
   Lemma Cons_agree : forall rd g s1 s2, agreeExcept rd s1 s2 ->
@@ -308,12 +468,10 @@ Section RelFpu.
   Proof.
     intros rd; induction g as [| e g IH]; intros s1 s2 Ha Hr Hc; [exact I |].
     destruct Hc as [He Hc]; split.
-    - destruct e as [x i d | | | | | |]; try exact I; cbn [entryOk] in *.
-      specialize (Hr _ (or_introl eq_refl)); cbn [readsR] in Hr.
-      apply orb_false_iff in Hr; destruct Hr as [Hr Hr3]; apply orb_false_iff in Hr; destruct Hr as [Hr1 Hr2].
-      rewrite He at 1; apply (inpOf_agree rd); [exact Ha | | |];
-        intros Heq; [rewrite Heq, Zmod.eqb_refl in Hr1 | rewrite Heq, Zmod.eqb_refl in Hr2 | rewrite Heq, Zmod.eqb_refl in Hr3];
-        discriminate.
+    - destruct e as [x i d | | | | | | | x d]; try exact I; cbn [entryOk] in *.
+      all: specialize (Hr _ (or_introl eq_refl)); cbn [readsR] in Hr.
+      all: destruct (readsR_false _ _ Hr) as [Hr1 [Hr2 Hr3]].
+      all: exact (eq_trans He (inpOf_agree rd _ _ _ _ Ha Hr1 Hr2 Hr3)).
     - apply (IH (entrySem e s1)); [apply agreeExcept_entrySem, Ha | intros e' He'; apply Hr; right; exact He' | exact Hc].
   Qed.
 
@@ -325,26 +483,85 @@ Section RelFpu.
   Local Abbreviation ls := (map (fuL F xlen narrow) lps).
   Local Abbreviation LsSt := (TreeState ElemState (fusTree F xlen narrow ls)).
 
-  (* FUs accept only operations whose result destination agrees with `wfOf` (true of the
-   * standard fus: they accept supported formats only). *)
+  (* FUs accept only operations whose result goes to an f register (true of the standard
+   * fus). *)
   Definition FUsWf : Prop :=
-    forall p, In p lps -> forall x : type InK, acceptsF F xlen narrow (fuL F xlen narrow p) (x @% "pkt") = true -> wfX x = wfOf (x @% "pkt").
+    forall p, In p lps -> forall x : type InK, acceptsF F xlen narrow (fuL F xlen narrow p) (x @% "pkt") = true ->
+      wfX x = true /\ wfOf (x @% "pkt") = true.
 
-  Record RelC (g : list Entry) (A : St) (p lp : bits RegVecSz) (ib : bool) (Ls : LsSt) (sigma : St) : Prop := {
+  (* An integer-result operation: its result goes to an integer register. *)
+  Definition IntOp (x : type InK) : Prop := opWritesXV narrow (x @% "pkt" @% "op") = true.
+
+  Local Abbreviation stOfX := (stOf F xlen narrow).
+
+  (* The integer-result block holds the uncollected operations: the queue the results of the
+   * computed ones, then the latch the one not computed yet. *)
+  Definition IntRel (ib : IntqSt ISK xlen nint) (g : list Entry) : Prop :=
+    exists qs ss, unc g = map (pair false) qs ++ map (pair true) ss /\ Forall IntOp ss /\
+      IntqHolds ISK xlen nint ib (map intEntS qs) (map stOfX ss).
+
+  Lemma IntRel_snoc : forall ib g e, uncE e = [] -> IntRel ib g -> IntRel ib (g ++ [e]).
+  Proof.
+    intros ib g e He [qs [ss [Hu H]]]; exists qs, ss; split; [| exact H].
+    rewrite unc_app; unfold unc at 2; cbn [flat_map]; rewrite He, !app_nil_r; exact Hu.
+  Qed.
+
+  Lemma IntRel_swap : forall ib pre e e' post, uncE e = uncE e' ->
+    IntRel ib (pre ++ e :: post) -> IntRel ib (pre ++ e' :: post).
+  Proof.
+    intros ib pre e e' post He [qs [ss [Hu H]]]; exists qs, ss; split; [| exact H].
+    rewrite unc_mid, <- He, <- unc_mid; exact Hu.
+  Qed.
+
+  (* Latching a new operation, computing the latched one, collecting the oldest result. *)
+  Lemma IntRel_stage : forall ib' g qs ss x,
+    unc g = map (pair false) qs ++ map (pair true) ss -> Forall IntOp ss -> IntOp x ->
+    IntqHolds ISK xlen nint ib' (map intEntS qs) (map stOfX ss ++ [stOfX x]) ->
+    IntRel ib' (g ++ [EInt x IStaged]).
+  Proof.
+    intros ib' g qs ss x Hu Hop Hx Hb; exists qs, (ss ++ [x]); split; [| split].
+    - rewrite unc_app, Hu, map_app, app_assoc; reflexivity.
+    - apply Forall_app; split; [exact Hop | constructor; [exact Hx | constructor]].
+    - rewrite map_app; exact Hb.
+  Qed.
+
+  Lemma IntRel_comp : forall ib' pre post qs ss x,
+    unc pre = map (pair false) qs -> unc post = map (pair true) ss -> Forall IntOp ss ->
+    IntqHolds ISK xlen nint ib' (map intEntS qs ++ [intEntS x]) (map stOfX ss) ->
+    IntRel ib' (pre ++ EInt x IQueued :: post).
+  Proof.
+    intros ib' pre post qs ss x Hpre Hpost Hop Hb; exists (qs ++ [x]), ss; split; [| split; [exact Hop |]].
+    - rewrite unc_mid, Hpre, Hpost, map_app, <- app_assoc; reflexivity.
+    - rewrite map_app; exact Hb.
+  Qed.
+
+  Lemma IntRel_coll : forall ib' pre post qs ss x,
+    unc pre = [] -> unc post = map (pair false) qs ++ map (pair true) ss -> Forall IntOp ss ->
+    IntqHolds ISK xlen nint ib' (map intEntS qs) (map stOfX ss) ->
+    IntRel ib' (pre ++ EInt x IColl :: post).
+  Proof.
+    intros ib' pre post qs ss x Hpre Hpost Hop Hb; exists qs, ss; split; [| split; [exact Hop | exact Hb]].
+    rewrite unc_mid, Hpre; exact Hpost.
+  Qed.
+
+  Record RelC (g : list Entry) (A : St) (p lp : bits RegVecSz) (ib : IntqSt ISK xlen nint) (Ls : LsSt) (sigma : St) : Prop := {
     r_cons  : Cons sigma g ;
-    r_fpr   : forall r, busyF p lp r = false -> archFpr flen A r = archFpr flen (foldSem g sigma) r ;
+    r_fpr   : forall r, bitOf p r = false -> archFpr flen A r = archFpr flen (foldSem g sigma) r ;
     r_frm   : archFrm flen A = archFrm flen (foldSem g sigma) ;
     r_fs    : archFs flen A = archFs flen (foldSem g sigma) ;
     r_ff    : archFflags flen (foldSem g sigma) = Zmod.or (archFflags flen A) (pendFlags g) ;
     r_pend  : forall r, bitOf p r = existsb (fun e => pendWE e r) g ;
     r_lpend : forall r, bitOf lp r = existsb (fun e => pendWL e r) g ;
-    r_ib    : length (filter isPendInt g) = (if ib then 1 else 0)%nat ;
+    r_iq    : IntRel ib g ;
     r_fus : FUsHold F xlen narrow lps Ls (pendIn g) ;
     r_nlt   : NLT g ;
     r_route : forall x i d, In (EExec x i d) g -> route F xlen narrow lps (x @% "pkt") = Some i
   }.
 
   (* --- Consequences --- *)
+
+  Lemma busy_p : forall (p lp : bits RegVecSz) r, busyF p lp r = false -> bitOf p r = false.
+  Proof. intros p lp r H; unfold busyF in H; apply orb_false_iff in H; exact (proj1 H). Qed.
 
   Lemma existsb_orb : forall (f h : Entry -> bool) l, existsb (fun e => f e || h e) l = existsb f l || existsb h l.
   Proof.
@@ -366,9 +583,9 @@ Section RelFpu.
   Qed.
 
   Lemma pendWE_writes : forall e r, pendWE e r = true -> writesR e r = true.
-  Proof. intros [x i [|] | | | | | |] r H; cbn [pendWE writesR] in *; try discriminate; exact H. Qed.
+  Proof. intros [x i [|] | | | | | | |] r H; cbn [pendWE writesR] in *; try discriminate; exact H. Qed.
   Lemma pendWL_writes : forall e r, pendWL e r = true -> writesR e r = true.
-  Proof. intros [| rd [v |] | | | | |] r H; cbn [pendWL writesR] in *; try discriminate; exact H. Qed.
+  Proof. intros [| rd [v |] | | | | | |] r H; cbn [pendWL writesR] in *; try discriminate; exact H. Qed.
   Lemma pendW_writes : forall e r, pendW e r = true -> writesR e r = true.
   Proof. intros e r H; unfold pendW in H; apply orb_true_iff in H; destruct H; [apply pendWE_writes | apply pendWL_writes]; assumption. Qed.
 
@@ -382,21 +599,22 @@ Section RelFpu.
       injection H as <-; destruct (IH _ _ Hr) as [q' [Hq Haq]]; exists q'; split; [exact Hq | exact Haq].
   Qed.
 
-  Lemma route_wf : FUsWf -> forall (x : type InK) i, route F xlen narrow lps (x @% "pkt") = Some i -> wfX x = wfOf (x @% "pkt").
+  Lemma route_wf : FUsWf -> forall (x : type InK) i, route F xlen narrow lps (x @% "pkt") = Some i ->
+    wfX x = true /\ wfOf (x @% "pkt") = true.
   Proof.
     intros Hwf x i Hr; destruct (route_accepts _ _ _ Hr) as [q [Hq Ha]].
     apply (Hwf q); [eapply nth_error_In; exact Hq | exact Ha].
   Qed.
 
-  Lemma sbOkF_true : forall p lp ib (pkt : type (FpuPktK narrow)) wf, sbOkF p lp ib pkt wf = true ->
-    busyF p lp (pktRs1 pkt) = false /\ busyF p lp (pktRs2 pkt) = false /\ busyF p lp (pktRs3 pkt) = false /\
-    (if wf then busyF p lp (pktRd pkt) = false else ib = false).
+  Lemma sbOkF_true : forall p lp (pkt : type (FpuPktK narrow)) wf, sbOkF p lp pkt wf = true ->
+    (usesRs1 narrow pkt = true -> busyF p lp (pktRs1 pkt) = false) /\
+    (usesRs2 narrow pkt = true -> busyF p lp (pktRs2 pkt) = false) /\
+    (usesRs3 narrow pkt = true -> busyF p lp (pktRs3 pkt) = false) /\
+    (wf = true -> busyF p lp (pktRd pkt) = false).
   Proof.
-    intros p lp ib pkt wf H; unfold sbOkF in H.
+    intros p lp pkt wf H; unfold sbOkF in H.
     repeat (apply andb_true_iff in H; destruct H as [H ?]).
-    repeat match goal with Hn : negb _ = true |- _ => apply negb_true_iff in Hn end.
-    split; [assumption | split; [assumption | split; [assumption |]]].
-    destruct wf; apply negb_true_iff; assumption.
+    repeat split; intros Hu; rewrite Hu in *; apply negb_true_iff; assumption.
   Qed.
 
   Lemma bitOf_setV : forall w r j, bitOf (bitSetV w r) j = if Zmod.eqb j r then true else bitOf w j.
@@ -411,21 +629,32 @@ Section RelFpu.
    * 4. PRESERVATION: ISSUE
    * =========================================================================== *)
 
+  (* The operands read at issue are the spec's, for the sources that are read: those are not busy. *)
+  Lemma inpOf_rel : forall g A p lp ib Ls sigma pkt (xv : bits xlen), RelC g A p lp ib Ls sigma ->
+    (usesRs1 narrow pkt = true -> busyF p lp (pktRs1 pkt) = false) ->
+    (usesRs2 narrow pkt = true -> busyF p lp (pktRs2 pkt) = false) ->
+    (usesRs3 narrow pkt = true -> busyF p lp (pktRs3 pkt) = false) ->
+    readEq (inpOf F xlen narrow A pkt xv) (inpOf F xlen narrow (foldSem g sigma) pkt xv).
+  Proof.
+    intros g A p lp ib Ls sigma pkt xv H Hb1 Hb2 Hb3; unfold readEq; rewrite !maskInp_inpOf, (r_frm _ _ _ _ _ _ _ H).
+    destruct (usesRs1 narrow pkt); [rewrite (r_fpr _ _ _ _ _ _ _ H _ (busy_p _ _ _ (Hb1 eq_refl))) |];
+      (destruct (usesRs2 narrow pkt); [rewrite (r_fpr _ _ _ _ _ _ _ H _ (busy_p _ _ _ (Hb2 eq_refl))) |]);
+      (destruct (usesRs3 narrow pkt); [rewrite (r_fpr _ _ _ _ _ _ _ H _ (busy_p _ _ _ (Hb3 eq_refl))) |]); reflexivity.
+  Qed.
+
   Lemma relC_issue : forall g A p lp ib Ls sigma pkt (xv : bits xlen) i Ls',
     FUsWf -> RelC g A p lp ib Ls sigma ->
-    sbOkF p lp ib pkt (wfOf pkt) = true -> route F xlen narrow lps pkt = Some i ->
+    sbOkF p lp pkt true = true -> route F xlen narrow lps pkt = Some i ->
     FUsHold F xlen narrow lps Ls' (setAt F xlen narrow (pendIn g) i (pendIn g i ++ [inpOf F xlen narrow A pkt xv])) ->
     RelC (g ++ [EExec (inpOf F xlen narrow A pkt xv) i false]) (archSetFs flen A dirtyZ)
-      (if wfOf pkt then bitSetV p (pktRd pkt) else p) lp (if wfOf pkt then ib else true) Ls' sigma.
+      (bitSetV p (pktRd pkt)) lp ib Ls' sigma.
   Proof.
     intros g A p lp ib Ls sigma pkt xv i Ls' Hwfl H Hsb Hr Hl'.
     set (x := inpOf F xlen narrow A pkt xv) in *.
     set (tau := foldSem g sigma).
-    destruct (sbOkF_true _ _ _ _ _ Hsb) as [Hb1 [Hb2 [Hb3 Hrd]]].
-    assert (Hwf : wfX x = wfOf pkt) by (apply (route_wf Hwfl x i); exact Hr).
-    assert (Hx : x = inpOf F xlen narrow tau pkt xv).
-    { unfold x, inpOf; rewrite (r_frm _ _ _ _ _ _ _ H), (r_fpr _ _ _ _ _ _ _ H _ Hb1),
-        (r_fpr _ _ _ _ _ _ _ H _ Hb2), (r_fpr _ _ _ _ _ _ _ H _ Hb3); reflexivity. }
+    destruct (sbOkF_true _ _ _ _ Hsb) as [Hb1 [Hb2 [Hb3 Hrd]]]; specialize (Hrd eq_refl).
+    assert (Hwf : wfX x = true) by (apply (route_wf Hwfl x i); exact Hr).
+    assert (Hx : readEq x (inpOf F xlen narrow tau pkt xv)) by (exact (inpOf_rel _ _ _ _ _ _ _ pkt xv H Hb1 Hb2 Hb3)).
     (* pending writers of the sources / destination *)
     assert (Hnp : forall r, busyF p lp r = false -> forall e0, In e0 g -> pendW e0 r = false)
       by (intros r Hb; exact (notbusy_nopend _ _ _ _ _ _ _ r H Hb)).
@@ -433,28 +662,24 @@ Section RelFpu.
     - apply Cons_snoc; split; [exact (r_cons _ _ _ _ _ _ _ H) | exact Hx].
     - intros r Hb; rewrite foldSem_snoc; fold tau.
       change (archFpr flen (archSetFs flen A dirtyZ) r) with (archFpr flen A r).
+      rewrite bitOf_setV in Hb.
       rewrite archFpr_entrySem_other.
-      + apply (r_fpr _ _ _ _ _ _ _ H); unfold busyF in *; destruct (wfOf pkt).
-        * rewrite bitOf_setV in Hb; destruct (Zmod.eqb r (pktRd pkt)); [discriminate | exact Hb].
-        * exact Hb.
-      + cbn [writesR]; rewrite Hwf; destruct (wfOf pkt); [| reflexivity].
-        cbn [andb]; unfold busyF in Hb; rewrite bitOf_setV in Hb.
+      + apply (r_fpr _ _ _ _ _ _ _ H).
+        destruct (Zmod.eqb r (pktRd pkt)); [discriminate | exact Hb].
+      + cbn [writesR]; rewrite Hwf; cbn [andb].
         destruct (Zmod.eqb_spec (rdOf x) r) as [<- | _]; [| reflexivity].
         change (rdOf x) with (pktRd pkt) in Hb; rewrite Zmod.eqb_refl in Hb; discriminate.
     - rewrite foldSem_snoc, archFrm_entrySem; exact (r_frm _ _ _ _ _ _ _ H).
     - rewrite foldSem_snoc, archFs_entrySem; reflexivity.
     - rewrite foldSem_snoc, archFflags_entrySem, (r_ff _ _ _ _ _ _ _ H), pendFlags_app.
       cbn [pendFlags fold_right flagsE]; rewrite bits_or_0_r, bits_or_assoc; reflexivity.
-    - intros r; rewrite existsb_app; cbn [existsb pendWE]; rewrite orb_false_r, Hwf.
-      destruct (wfOf pkt); cbn [andb]; [| rewrite (r_pend _ _ _ _ _ _ _ H), orb_false_r; reflexivity].
+    - intros r; rewrite existsb_app; cbn [existsb pendWE]; rewrite orb_false_r, Hwf; cbn [andb].
       rewrite bitOf_setV, (r_pend _ _ _ _ _ _ _ H); change (rdOf x) with (pktRd pkt).
       destruct (Zmod.eqb_spec r (pktRd pkt)) as [-> | Hne]; [rewrite Zmod.eqb_refl, orb_true_r; reflexivity |].
       replace (Zmod.eqb (pktRd pkt) r) with false; [rewrite orb_false_r; reflexivity |].
       symmetry; apply Zmod_eqb_neq; intros He; apply Hne; symmetry; exact He.
     - intros r; rewrite existsb_app; cbn [existsb pendWL]; rewrite orb_false_r; exact (r_lpend _ _ _ _ _ _ _ H r).
-    - rewrite length_filter_app, (r_ib _ _ _ _ _ _ _ H); cbn [filter isPendInt]; rewrite Hwf.
-      destruct (wfOf pkt); cbn [negb length]; [lia |].
-      rewrite Hrd; reflexivity.
+    - apply IntRel_snoc; [reflexivity | exact (r_iq _ _ _ _ _ _ _ H)].
     - eapply FUsHold_ext; [| exact Hl']; intros j; unfold setAt; rewrite pendIn_app.
       change (pendIn [EExec x i false] j) with (entryPendIn j (EExec x i false) ++ []); cbn [entryPendIn].
       destruct (Nat.eqb_spec j i) as [-> | Hne].
@@ -462,15 +687,14 @@ Section RelFpu.
       + rewrite (proj2 (Nat.eqb_neq i j) (fun Hij => Hne (eq_sym Hij))); cbn [app]; rewrite app_nil_r; reflexivity.
     - apply NLT_app; split; [exact (r_nlt _ _ _ _ _ _ _ H) | split; [split; [intros r _ ? [] | exact I] |]].
       intros e0 r He0 Hp e' [<- | []]; split.
-      + cbn [writesR]; rewrite Hwf; destruct (wfOf pkt) eqn:Hw; [| reflexivity].
-        destruct (Zmod.eqb_spec (rdOf x) r) as [Heq | _]; [| apply andb_false_r].
+      + cbn [writesR]; rewrite Hwf; cbn [andb].
+        destruct (Zmod.eqb_spec (rdOf x) r) as [Heq | _]; [| reflexivity].
         change (rdOf x) with (pktRd pkt) in Heq; subst r.
         rewrite (Hnp _ Hrd e0 He0) in Hp; discriminate.
       + cbn [readsR]; change (x @% "pkt") with pkt.
-        destruct (Zmod.eqb_spec (pktRs1 pkt) r) as [<- | _]; [rewrite (Hnp _ Hb1 e0 He0) in Hp; discriminate |].
-        destruct (Zmod.eqb_spec (pktRs2 pkt) r) as [<- | _]; [rewrite (Hnp _ Hb2 e0 He0) in Hp; discriminate |].
-        destruct (Zmod.eqb_spec (pktRs3 pkt) r) as [<- | _]; [rewrite (Hnp _ Hb3 e0 He0) in Hp; discriminate |].
-        reflexivity.
+        apply readsR_intro; intros Hu E; subst r;
+          [rewrite (Hnp _ (Hb1 Hu) e0 He0) in Hp | rewrite (Hnp _ (Hb2 Hu) e0 He0) in Hp |
+           rewrite (Hnp _ (Hb3 Hu) e0 He0) in Hp]; discriminate.
     - intros x' i' d Hin; apply in_app_or in Hin; destruct Hin as [Hin | [Heq | []]].
       + exact (r_route _ _ _ _ _ _ _ H _ _ _ Hin).
       + injection Heq as <- <- _; exact Hr.
@@ -485,7 +709,7 @@ Section RelFpu.
   Proof.
     induction g as [| e g IH]; intros i x xs H; [discriminate |].
     unfold pendIn in H; cbn [flat_map] in H; fold (pendIn g i) in H.
-    destruct e as [y j [|] | | | | | |]; cbn [entryPendIn app] in H;
+    destruct e as [y j [|] | | | | | | |]; cbn [entryPendIn app] in H;
       try (destruct (IH _ _ _ H) as [pre [post [-> [Hpre Hpost]]]];
            eexists (_ :: pre), post; split; [reflexivity | split; [exact Hpre | exact Hpost]]).
     destruct (Nat.eqb_spec j i) as [-> | Hne]; cbn [app] in H.
@@ -515,7 +739,7 @@ Section RelFpu.
     archFflags flen (foldSem g sigma) = Zmod.or (Zmod.or (archFflags flen A) ((resOf x) @% "flags")) (pendFlags g') /\
     (forall r, existsb (fun e => pendWE e r) g = existsb (fun e => pendWE e r) g' || (wfX x && Zmod.eqb (rdOf x) r)) /\
     (forall r, existsb (fun e => pendWL e r) g' = existsb (fun e => pendWL e r) g) /\
-    length (filter isPendInt g) = (length (filter isPendInt g') + (if wfX x then 0 else 1))%nat /\
+    iqOf g' = iqOf g /\
     (forall j, pendIn g' j = setAt F xlen narrow (pendIn g) i (pendIn post i) j) /\
     NLT g' /\
     (forall x' i' d, In (EExec x' i' d) g' -> route F xlen narrow lps (x' @% "pkt") = Some i').
@@ -532,7 +756,7 @@ Section RelFpu.
       destruct (existsb (fun e => pendWE e r) pre), (wfX x && Zmod.eqb (rdOf x) r), (existsb (fun e => pendWE e r) post); reflexivity. }
     split; [intros r; unfold g'; rewrite !existsb_app3; reflexivity |].
     split.
-    { unfold g'; rewrite !length_filter_app; cbn [filter isPendInt]; destruct (wfX x); cbn [negb length]; lia. }
+    { unfold g'; rewrite !iqOf_app; reflexivity. }
     split.
     { intros j; unfold setAt, g'; rewrite !pendIn_app.
       change (pendIn (EExec x i true :: post) j) with (pendIn post j).
@@ -591,7 +815,7 @@ Section RelFpu.
       change (archFpr flen (archSetFflags flen (archSetFpr flen A (rdOf x) ((resOf x) @% "res")) (Zmod.or (archFflags flen A) ((resOf x) @% "flags"))) r)
         with (archFpr flen (archSetFpr flen A (rdOf x) ((resOf x) @% "res")) r).
       rewrite archFpr_setFpr; destruct (Zmod.eqb_spec r (rdOf x)) as [-> | Hne]; [symmetry; exact Hlast |].
-      apply (r_fpr _ _ _ _ _ _ _ H); unfold busyF in *; rewrite bitOf_clrV in Hb.
+      apply (r_fpr _ _ _ _ _ _ _ H); rewrite bitOf_clrV in Hb.
       rewrite (Zmod_eqb_neq _ _ _ Hne) in Hb; exact Hb.
     - rewrite Hf; exact (r_frm _ _ _ _ _ _ _ H).
     - rewrite Hf; exact (r_fs _ _ _ _ _ _ _ H).
@@ -601,32 +825,8 @@ Section RelFpu.
       replace (Zmod.eqb (rdOf x) r) with false by (symmetry; apply Zmod_eqb_neq; intros He; apply Hne; symmetry; exact He).
       rewrite andb_false_r, orb_false_r; reflexivity.
     - intros r; rewrite Hpl; exact (r_lpend _ _ _ _ _ _ _ H r).
-    - pose proof (r_ib _ _ _ _ _ _ _ H) as Hi; rewrite Hib, Hw in Hi; rewrite <- Hi; lia.
-    - eapply FUsHold_ext; [| exact Hl']; intros j; rewrite Hpi, Hpost; reflexivity.
-    - exact Hn.
-    - exact Hr.
-  Qed.
-
-  Lemma relC_intResp : forall g A p lp ib Ls sigma i x xs Ls',
-    RelC g A p lp ib Ls sigma -> pendIn g i = x :: xs -> wfX x = false ->
-    FUsHold F xlen narrow lps Ls' (setAt F xlen narrow (pendIn g) i xs) ->
-    exists pre post, g = pre ++ EExec x i false :: post /\
-      RelC (pre ++ EExec x i true :: post) (archSetFflags flen A (Zmod.or (archFflags flen A) ((resOf x) @% "flags")))
-        p lp false Ls' sigma.
-  Proof.
-    intros g A p lp ib Ls sigma i x xs Ls' H Hx Hw Hl'.
-    destruct (markDone_split _ _ _ _ Hx) as [pre [post [Hg [Hpre Hpost]]]].
-    exists pre, post; split; [exact Hg |].
-    destruct (relC_mark _ _ _ _ _ _ _ _ _ _ _ H Hg Hpre) as [Hc [Hf [Hff [Hpe [Hpl [Hib [Hpi [Hn Hr]]]]]]]].
-    constructor.
-    - exact Hc.
-    - intros r Hb; rewrite Hf; exact (r_fpr _ _ _ _ _ _ _ H r Hb).
-    - rewrite Hf; exact (r_frm _ _ _ _ _ _ _ H).
-    - rewrite Hf; exact (r_fs _ _ _ _ _ _ _ H).
-    - rewrite Hf, Hff; reflexivity.
-    - intros r; rewrite (r_pend _ _ _ _ _ _ _ H), Hpe, Hw; cbn [andb]; apply orb_false_r.
-    - intros r; rewrite Hpl; exact (r_lpend _ _ _ _ _ _ _ H r).
-    - pose proof (r_ib _ _ _ _ _ _ _ H) as Hi; rewrite Hib, Hw in Hi; destruct ib; cbn in Hi |- *; lia.
+    - unfold g'; apply (IntRel_swap _ pre (EExec x i false)); [reflexivity |].
+      rewrite <- Hg; exact (r_iq _ _ _ _ _ _ _ H).
     - eapply FUsHold_ext; [| exact Hl']; intros j; rewrite Hpi, Hpost; reflexivity.
     - exact Hn.
     - exact Hr.
@@ -640,28 +840,28 @@ Section RelFpu.
    * 6. PRESERVATION: WRITES, LOADS
    * =========================================================================== *)
 
-  Lemma relC_snoc_done : forall g A p lp ib Ls sigma e A',
+  Lemma relC_snoc_gen : forall g A p lp ib Ls sigma e A' ib',
     RelC g A p lp ib Ls sigma ->
-    entryOk (foldSem g sigma) e -> isPendInt e = false -> flagsE e = Zmod.zero ->
+    entryOk (foldSem g sigma) e -> IntRel ib' (g ++ [e]) ->
     (forall r, pendWE e r = false) -> (forall r, pendWL e r = false) -> (forall j, entryPendIn j e = []) ->
     (forall x i d, e <> EExec x i d) ->
     (forall r, busyF p lp r = true -> writesR e r = false /\ readsR e r = false) ->
-    (forall r, busyF p lp r = false -> archFpr flen A' r = archFpr flen (entrySem e (foldSem g sigma)) r) ->
+    (forall r, bitOf p r = false -> archFpr flen A' r = archFpr flen (entrySem e (foldSem g sigma)) r) ->
     archFrm flen A' = archFrm flen (entrySem e (foldSem g sigma)) ->
     archFs flen A' = archFs flen (entrySem e (foldSem g sigma)) ->
-    archFflags flen (entrySem e (foldSem g sigma)) = Zmod.or (archFflags flen A') (pendFlags g) ->
-    RelC (g ++ [e]) A' p lp ib Ls sigma.
+    archFflags flen (entrySem e (foldSem g sigma)) = Zmod.or (archFflags flen A') (Zmod.or (pendFlags g) (flagsE e)) ->
+    RelC (g ++ [e]) A' p lp ib' Ls sigma.
   Proof.
-    intros g A p lp ib Ls sigma e A' H Hok Hi Hf Hwe Hwl Hpi Hne Hcl Hfpr Hfrm Hfs Hff.
+    intros g A p lp ib Ls sigma e A' ib' H Hok Hi Hwe Hwl Hpi Hne Hcl Hfpr Hfrm Hfs Hff.
     constructor.
     - apply Cons_snoc; split; [exact (r_cons _ _ _ _ _ _ _ H) | exact Hok].
     - intros r Hb; rewrite foldSem_snoc; exact (Hfpr r Hb).
     - rewrite foldSem_snoc; exact Hfrm.
     - rewrite foldSem_snoc; exact Hfs.
-    - rewrite foldSem_snoc, Hff, pendFlags_app; cbn [pendFlags fold_right]; rewrite Hf, bits_or_0_l, bits_or_0_r; reflexivity.
+    - rewrite foldSem_snoc, Hff, pendFlags_app; cbn [pendFlags fold_right]; rewrite bits_or_0_r; reflexivity.
     - intros r; rewrite existsb_app; cbn [existsb]; rewrite Hwe, orb_false_r; exact (r_pend _ _ _ _ _ _ _ H r).
     - intros r; rewrite existsb_app; cbn [existsb]; rewrite Hwl, orb_false_r; exact (r_lpend _ _ _ _ _ _ _ H r).
-    - rewrite length_filter_app; cbn [filter]; rewrite Hi; cbn [length]; rewrite Nat.add_0_r; exact (r_ib _ _ _ _ _ _ _ H).
+    - exact Hi.
     - eapply FUsHold_ext; [| exact (r_fus _ _ _ _ _ _ _ H)]; intros j; rewrite pendIn_app.
       change (pendIn [e] j) with (entryPendIn j e ++ []); rewrite Hpi; cbn [app]; rewrite app_nil_r; reflexivity.
     - apply NLT_app; split; [exact (r_nlt _ _ _ _ _ _ _ H) | split; [split; [intros r Hr; unfold pendW in Hr; rewrite Hwe, Hwl in Hr; discriminate | exact I] |]].
@@ -670,6 +870,90 @@ Section RelFpu.
     - intros x i d Hin; apply in_app_or in Hin; destruct Hin as [Hin | [Heq | []]];
         [exact (r_route _ _ _ _ _ _ _ H _ _ _ Hin) | exfalso; apply (Hne x i d); exact Heq].
   Qed.
+
+  Lemma relC_snoc_done : forall g A p lp ib Ls sigma e A',
+    RelC g A p lp ib Ls sigma ->
+    entryOk (foldSem g sigma) e -> uncE e = [] -> flagsE e = Zmod.zero ->
+    (forall r, pendWE e r = false) -> (forall r, pendWL e r = false) -> (forall j, entryPendIn j e = []) ->
+    (forall x i d, e <> EExec x i d) ->
+    (forall r, busyF p lp r = true -> writesR e r = false /\ readsR e r = false) ->
+    (forall r, bitOf p r = false -> archFpr flen A' r = archFpr flen (entrySem e (foldSem g sigma)) r) ->
+    archFrm flen A' = archFrm flen (entrySem e (foldSem g sigma)) ->
+    archFs flen A' = archFs flen (entrySem e (foldSem g sigma)) ->
+    archFflags flen (entrySem e (foldSem g sigma)) = Zmod.or (archFflags flen A') (pendFlags g) ->
+    RelC (g ++ [e]) A' p lp ib Ls sigma.
+  Proof.
+    intros g A p lp ib Ls sigma e A' H Hok Hi Hf Hwe Hwl Hpi Hne Hcl Hfpr Hfrm Hfs Hff.
+    apply (relC_snoc_gen _ _ _ _ _ _ _ _ _ _ H Hok); try assumption.
+    - apply IntRel_snoc; [exact Hi | exact (r_iq _ _ _ _ _ _ _ H)].
+    - rewrite Hf, bits_or_0_r; exact Hff.
+  Qed.
+
+  (* Issue of an integer-result operation: it is latched; its flags are owed. *)
+  Lemma relC_issueInt : forall g A p lp ib ib' Ls sigma pkt (xv : bits xlen),
+    RelC g A p lp ib Ls sigma ->
+    sbOkF p lp pkt false = true -> wfX (inpOf F xlen narrow A pkt xv) = false ->
+    IntRel ib' (g ++ [EInt (inpOf F xlen narrow A pkt xv) IStaged]) ->
+    RelC (g ++ [EInt (inpOf F xlen narrow A pkt xv) IStaged]) (archSetFs flen A dirtyZ) p lp ib' Ls sigma.
+  Proof.
+    intros g A p lp ib ib' Ls sigma pkt xv H Hsb Hwf Hq.
+    set (x := inpOf F xlen narrow A pkt xv) in *.
+    destruct (sbOkF_true _ _ _ _ Hsb) as [Hb1 [Hb2 [Hb3 _]]].
+    assert (Hx : readEq x (inpOf F xlen narrow (foldSem g sigma) pkt xv)) by (exact (inpOf_rel _ _ _ _ _ _ _ pkt xv H Hb1 Hb2 Hb3)).
+    apply (relC_snoc_gen _ _ _ _ _ _ _ _ _ _ H); try reflexivity; try discriminate.
+    - exact Hx.
+    - exact Hq.
+    - intros r Hr; split; [reflexivity |].
+      cbn [readsR]; change (x @% "pkt") with pkt.
+      apply readsR_intro; intros Hu E; subst r;
+        [rewrite (Hb1 Hu) in Hr | rewrite (Hb2 Hu) in Hr | rewrite (Hb3 Hu) in Hr]; discriminate.
+    - intros r Hr; exact (r_fpr _ _ _ _ _ _ _ H r Hr).
+    - exact (r_frm _ _ _ _ _ _ _ H).
+    - cbn [entrySem flagsE].
+      change (Zmod.or (archFflags flen (foldSem g sigma)) ((resOf x) @% "flags") =
+              Zmod.or (archFflags flen A) (Zmod.or (pendFlags g) ((resOf x) @% "flags"))).
+      rewrite (r_ff _ _ _ _ _ _ _ H), !bits_or_assoc; reflexivity.
+  Qed.
+
+  (* A change of phase of an integer-result operation.  The flags it owed, if any, are applied:
+   * those of the operation from `IStaged` to `IQueued`, none from `IQueued` to `IColl`. *)
+  Lemma relC_intPh : forall g A p lp ib ib' Ls sigma pre post x ph ph',
+    RelC g A p lp ib Ls sigma -> g = pre ++ EInt x ph :: post ->
+    let g' := pre ++ EInt x ph' :: post in
+    flagsE (EInt x ph') = Zmod.zero ->
+    IntRel ib' g' ->
+    foldSem g' sigma = foldSem g sigma /\
+    RelC g' (archSetFflags flen A (Zmod.or (archFflags flen A) (flagsE (EInt x ph)))) p lp ib' Ls sigma.
+  Proof.
+    intros g A p lp ib ib' Ls sigma pre post x ph ph' H Hg g' Hz Hq'.
+    assert (Hf : foldSem g' sigma = foldSem g sigma) by (unfold g'; rewrite Hg, !foldSem_app; reflexivity).
+    split; [exact Hf |].
+    constructor.
+    - pose proof (r_cons _ _ _ _ _ _ _ H) as Hc; rewrite Hg in Hc; apply Cons_app in Hc; destruct Hc as [Hc1 [He Hc2]].
+      apply Cons_app; split; [exact Hc1 | split; [exact He | exact Hc2]].
+    - intros r Hb; rewrite Hf; exact (r_fpr _ _ _ _ _ _ _ H r Hb).
+    - rewrite Hf; exact (r_frm _ _ _ _ _ _ _ H).
+    - rewrite Hf; exact (r_fs _ _ _ _ _ _ _ H).
+    - rewrite Hf, (r_ff _ _ _ _ _ _ _ H), Hg; unfold g'; rewrite !pendFlags_app; cbn [pendFlags fold_right].
+      fold (pendFlags post); rewrite Hz.
+      change (archFflags flen (archSetFflags flen A (Zmod.or (archFflags flen A) (flagsE (EInt x ph)))))
+        with (Zmod.or (archFflags flen A) (flagsE (EInt x ph))).
+      apply or_swap5.
+    - intros r; rewrite (r_pend _ _ _ _ _ _ _ H), Hg; unfold g'; rewrite !existsb_app3; reflexivity.
+    - intros r; rewrite (r_lpend _ _ _ _ _ _ _ H), Hg; unfold g'; rewrite !existsb_app3; reflexivity.
+    - exact Hq'.
+    - eapply FUsHold_ext; [| exact (r_fus _ _ _ _ _ _ _ H)]; intros j; rewrite Hg; unfold g'; rewrite !pendIn_app; reflexivity.
+    - pose proof (r_nlt _ _ _ _ _ _ _ H) as Hn; rewrite Hg in Hn; apply NLT_app in Hn; destruct Hn as [Hn1 [[_ Hn2] Hn3]].
+      apply NLT_app; split; [exact Hn1 | split; [split; [intros r Hr; discriminate | exact Hn2] |]].
+      intros e0 r He0 Hp e' [<- | He'];
+        [exact (Hn3 e0 r He0 Hp (EInt x ph) (or_introl eq_refl)) | exact (Hn3 e0 r He0 Hp e' (or_intror He'))].
+    - intros x' i d Hin; apply (r_route _ _ _ _ _ _ _ H x' i d); rewrite Hg.
+      unfold g' in Hin; apply in_app_or in Hin; apply in_or_app; destruct Hin as [Hin | [Heq | Hin]];
+        [left; exact Hin | discriminate | right; right; exact Hin].
+  Qed.
+
+  Lemma archSetFflags_or0 : forall A : St, archSetFflags flen A (Zmod.or (archFflags flen A) Zmod.zero) = A.
+  Proof. intros [r [frm [ff [fs []]]]]; unfold archSetFflags, archFflags, archFrm, archFs, mkArch; cbn [Fst Snd]; rewrite bits_or_0_r; reflexivity. Qed.
 
   Lemma relC_writeT : forall g A p lp ib Ls sigma idx v,
     RelC g A p lp ib Ls sigma -> busyF p lp idx = false ->
@@ -713,44 +997,41 @@ Section RelFpu.
     rewrite (H e (or_introl eq_refl)), IH by (intros e' He'; apply H; right; exact He'); apply bits_or_0_l.
   Qed.
 
-  Lemma drained_pendFlags : forall g A p lp ib Ls sigma, RelC g A p lp ib Ls sigma ->
-    drainedF p ib = true -> pendFlags g = Zmod.zero.
+  Lemma drained_pendFlags : forall g A p lp ib Ls sigma, FUsWf -> RelC g A p lp ib Ls sigma ->
+    drainedF p = true -> (forall x, ~ In (EInt x IStaged) g) -> pendFlags g = Zmod.zero.
   Proof.
-    intros g A p lp ib Ls sigma H Hd; unfold drainedF in Hd; apply andb_true_iff in Hd; destruct Hd as [Hp Hib].
-    apply negb_true_iff in Hib; subst ib.
-    apply pendFlags_zero; intros [x i [|] | | | | | |] He; try reflexivity; exfalso.
-    destruct (wfX x) eqn:Hw.
-    - pose proof (r_pend _ _ _ _ _ _ _ H (rdOf x)) as Hpe.
-      rewrite (bitOf_zero_eq _ _ Hp) in Hpe; symmetry in Hpe.
-      assert (existsb (fun e => pendWE e (rdOf x)) g = true)
-        by (apply existsb_exists; exists (EExec x i false); split; [exact He | cbn [pendWE]; rewrite Hw, Zmod.eqb_refl; reflexivity]).
-      congruence.
-    - pose proof (r_ib _ _ _ _ _ _ _ H) as Hi.
-      assert (In (EExec x i false) (filter isPendInt g)) by (apply filter_In; split; [exact He | cbn [isPendInt]; rewrite Hw; reflexivity]).
-      destruct (filter isPendInt g); [contradiction | discriminate].
+    intros g A p lp ib Ls sigma Hwfl H Hp Hns; unfold drainedF in Hp.
+    apply pendFlags_zero; intros [x i [|] | | | | | | | x [| |]] He; try reflexivity; exfalso;
+      [| exact (Hns x He)].
+    assert (Hw : wfX x = true) by (apply (route_wf Hwfl x i); exact (r_route _ _ _ _ _ _ _ H _ _ _ He)).
+    pose proof (r_pend _ _ _ _ _ _ _ H (rdOf x)) as Hpe.
+    rewrite (bitOf_zero_eq _ _ Hp) in Hpe; symmetry in Hpe.
+    assert (existsb (fun e => pendWE e (rdOf x)) g = true)
+      by (apply existsb_exists; exists (EExec x i false); split; [exact He | cbn [pendWE]; rewrite Hw, Zmod.eqb_refl; reflexivity]).
+    congruence.
   Qed.
 
   Lemma relC_fflags : forall g A p lp ib Ls sigma v,
-    RelC g A p lp ib Ls sigma -> drainedF p ib = true ->
+    FUsWf -> RelC g A p lp ib Ls sigma -> drainedF p = true -> (forall x, ~ In (EInt x IStaged) g) ->
     RelC (g ++ [EFflags v]) (fflagsWriteSem F A v) p lp ib Ls sigma.
   Proof.
-    intros g A p lp ib Ls sigma v H Hd.
+    intros g A p lp ib Ls sigma v Hwfl H Hd Hns.
     apply (relC_snoc_done _ _ _ _ _ _ _ _ _ H); try (intros; exact I); try reflexivity; try discriminate.
     - intros r Hr; split; reflexivity.
     - intros r Hr; exact (r_fpr _ _ _ _ _ _ _ H r Hr).
     - exact (r_frm _ _ _ _ _ _ _ H).
-    - rewrite (drained_pendFlags _ _ _ _ _ _ _ H Hd), bits_or_0_r; reflexivity.
+    - rewrite (drained_pendFlags _ _ _ _ _ _ _ Hwfl H Hd Hns), bits_or_0_r; reflexivity.
   Qed.
 
   Lemma relC_fcsr : forall g A p lp ib Ls sigma v,
-    RelC g A p lp ib Ls sigma -> drainedF p ib = true ->
+    FUsWf -> RelC g A p lp ib Ls sigma -> drainedF p = true -> (forall x, ~ In (EInt x IStaged) g) ->
     RelC (g ++ [EFcsr v]) (fcsrWriteSem F A v) p lp ib Ls sigma.
   Proof.
-    intros g A p lp ib Ls sigma v H Hd.
+    intros g A p lp ib Ls sigma v Hwfl H Hd Hns.
     apply (relC_snoc_done _ _ _ _ _ _ _ _ _ H); try (intros; exact I); try reflexivity; try discriminate.
     - intros r Hr; split; reflexivity.
     - intros r Hr; exact (r_fpr _ _ _ _ _ _ _ H r Hr).
-    - rewrite (drained_pendFlags _ _ _ _ _ _ _ H Hd), bits_or_0_r; reflexivity.
+    - rewrite (drained_pendFlags _ _ _ _ _ _ _ Hwfl H Hd Hns), bits_or_0_r; reflexivity.
   Qed.
 
   Lemma relC_reserve : forall g A p lp ib Ls sigma rd,
@@ -763,8 +1044,7 @@ Section RelFpu.
     - apply Cons_snoc; split; [exact (r_cons _ _ _ _ _ _ _ H) | exact I].
     - intros r Hr; rewrite foldSem_snoc; cbn [entrySem].
       change (archFpr flen A r = archFpr flen (foldSem g sigma) r).
-      apply (r_fpr _ _ _ _ _ _ _ H); unfold busyF in *; rewrite bitOf_setV in Hr.
-      destruct (Zmod.eqb r rd); [rewrite orb_true_r in Hr; discriminate | exact Hr].
+      apply (r_fpr _ _ _ _ _ _ _ H); exact Hr.
     - rewrite foldSem_snoc; exact (r_frm _ _ _ _ _ _ _ H).
     - rewrite foldSem_snoc; reflexivity.
     - rewrite foldSem_snoc, pendFlags_app; cbn [pendFlags fold_right flagsE entrySem].
@@ -773,7 +1053,7 @@ Section RelFpu.
     - intros r; rewrite existsb_app, bitOf_setV, (r_lpend _ _ _ _ _ _ _ H); cbn [existsb pendWL]; rewrite orb_false_r.
       destruct (Zmod.eqb_spec r rd) as [-> | Hne]; [rewrite Zmod.eqb_refl, orb_true_r; reflexivity |].
       rewrite (Zmod_eqb_neq _ rd r (fun He => Hne (eq_sym He))), orb_false_r; reflexivity.
-    - rewrite length_filter_app; cbn [filter isPendInt length]; rewrite Nat.add_0_r; exact (r_ib _ _ _ _ _ _ _ H).
+    - apply IntRel_snoc; [reflexivity | exact (r_iq _ _ _ _ _ _ _ H)].
     - eapply FUsHold_ext; [| exact (r_fus _ _ _ _ _ _ _ H)]; intros j; rewrite pendIn_app.
       change (pendIn [ELoad rd None] j) with (@nil (type InK)); rewrite app_nil_r; reflexivity.
     - apply NLT_app; split; [exact (r_nlt _ _ _ _ _ _ _ H) | split; [split; [intros r Hr e' [] | exact I] |]].
@@ -790,7 +1070,7 @@ Section RelFpu.
   Proof.
     intros g A p lp ib Ls sigma rd v H Hl.
     rewrite (r_lpend _ _ _ _ _ _ _ H) in Hl; apply existsb_exists in Hl; destruct Hl as [e [He Hpe]].
-    destruct e as [| rd' [w |] | | | | |]; cbn [pendWL] in Hpe; try discriminate.
+    destruct e as [| rd' [w |] | | | | | |]; cbn [pendWL] in Hpe; try discriminate.
     apply Zmod.eqb_eq in Hpe; subst rd'.
     destruct (in_split _ _ He) as [pre [post Hg]].
     exists pre, post; split; [exact Hg |].
@@ -815,8 +1095,7 @@ Section RelFpu.
       intros r Hr; unfold writeSem; change (archFpr flen (foldSem pre sigma) r = archFpr flen (archSetFpr flen (foldSem pre sigma) rd v) r).
       symmetry; apply archFpr_setFpr_other; exact Hr.
     - intros r Hb; rewrite archFpr_setFpr; destruct (Zmod.eqb_spec r rd) as [-> | Hne]; [symmetry; exact Hlast |].
-      rewrite <- (Hfpr r Hne); apply (r_fpr _ _ _ _ _ _ _ H); unfold busyF in *; rewrite bitOf_clrV in Hb.
-      rewrite (Zmod_eqb_neq _ _ _ Hne) in Hb; exact Hb.
+      rewrite <- (Hfpr r Hne); apply (r_fpr _ _ _ _ _ _ _ H); exact Hb.
     - rewrite <- Hfrm; exact (r_frm _ _ _ _ _ _ _ H).
     - rewrite <- Hfs; exact (r_fs _ _ _ _ _ _ _ H).
     - rewrite <- Hff, (r_ff _ _ _ _ _ _ _ H), Hg, !pendFlags_app; reflexivity.
@@ -830,7 +1109,8 @@ Section RelFpu.
         cbn [writesR] in Hw; rewrite Zmod.eqb_refl in Hw; discriminate.
       + destruct (pendWL e' rd) eqn:Hp; [| reflexivity]; exfalso.
         destruct (Hclean e' He') as [Hw _]; rewrite (pendWL_writes _ _ Hp) in Hw; discriminate.
-    - rewrite <- (r_ib _ _ _ _ _ _ _ H), Hg, !length_filter_app; reflexivity.
+    - apply (IntRel_swap _ pre (ELoad rd None)); [reflexivity |].
+      rewrite <- Hg; exact (r_iq _ _ _ _ _ _ _ H).
     - eapply FUsHold_ext; [| exact (r_fus _ _ _ _ _ _ _ H)]; intros j; rewrite Hg, !pendIn_app; reflexivity.
     - pose proof (r_nlt _ _ _ _ _ _ _ H) as Hn; rewrite Hg in Hn; apply NLT_app in Hn; destruct Hn as [Hn1 [[_ Hn2] Hn3]].
       apply NLT_app; split; [exact Hn1 | split; [split; [intros r Hr; discriminate | exact Hn2] |]].
@@ -841,15 +1121,62 @@ Section RelFpu.
         [left; exact Hin | discriminate | right; right; exact Hin].
   Qed.
 
+  (* A reserved load that is given up: its entry becomes "`fs` was set to Dirty", which is all a
+   * reservation does to the spec state. *)
+  Lemma relC_cancel : forall g A p lp ib Ls sigma rd,
+    RelC g A p lp ib Ls sigma -> bitOf lp rd = true ->
+    exists pre post, g = pre ++ ELoad rd None :: post /\
+      foldSem (pre ++ EFs dirtyZ :: post) sigma = foldSem g sigma /\
+      RelC (pre ++ EFs dirtyZ :: post) A p (bitClrV lp rd) ib Ls sigma.
+  Proof.
+    intros g A p lp ib Ls sigma rd H Hl.
+    rewrite (r_lpend _ _ _ _ _ _ _ H) in Hl; apply existsb_exists in Hl; destruct Hl as [e [He Hpe]].
+    destruct e as [| rd' [w |] | | | | | |]; cbn [pendWL] in Hpe; try discriminate.
+    apply Zmod.eqb_eq in Hpe; subst rd'.
+    destruct (in_split _ _ He) as [pre [post Hg]].
+    exists pre, post; split; [exact Hg |].
+    set (g' := pre ++ EFs dirtyZ :: post).
+    assert (Hf : foldSem g' sigma = foldSem g sigma) by (unfold g'; rewrite Hg, !foldSem_app; reflexivity).
+    split; [exact Hf |].
+    assert (Hn0 := r_nlt _ _ _ _ _ _ _ H); rewrite Hg in Hn0; apply NLT_app in Hn0; destruct Hn0 as [_ [[Hclean _] Hcross]].
+    specialize (Hclean rd ltac:(unfold pendW; cbn [pendWE pendWL]; apply Zmod.eqb_refl)).
+    constructor.
+    - pose proof (r_cons _ _ _ _ _ _ _ H) as Hc; rewrite Hg in Hc; apply Cons_app in Hc; destruct Hc as [Hc1 [_ Hc2]].
+      apply Cons_app; split; [exact Hc1 | split; [exact I | exact Hc2]].
+    - intros r Hb; rewrite Hf; exact (r_fpr _ _ _ _ _ _ _ H r Hb).
+    - rewrite Hf; exact (r_frm _ _ _ _ _ _ _ H).
+    - rewrite Hf; exact (r_fs _ _ _ _ _ _ _ H).
+    - rewrite Hf, (r_ff _ _ _ _ _ _ _ H), Hg; unfold g'; rewrite !pendFlags_app; reflexivity.
+    - intros r; rewrite (r_pend _ _ _ _ _ _ _ H), Hg; unfold g'; rewrite !existsb_app3; reflexivity.
+    - intros r; unfold g'; rewrite bitOf_clrV, (r_lpend _ _ _ _ _ _ _ H), Hg, !existsb_app3; cbn [pendWL].
+      destruct (Zmod.eqb_spec r rd) as [-> | Hne]; [| rewrite (Zmod_eqb_neq _ rd r (fun He' => Hne (eq_sym He'))); reflexivity].
+      rewrite orb_false_r; symmetry; apply orb_false_iff; split; apply existsb_false_intro; intros e' He'.
+      + destruct (pendWL e' rd) eqn:Hp; [| reflexivity]; exfalso.
+        assert (Hpw : pendW e' rd = true) by (unfold pendW; rewrite Hp, orb_true_r; reflexivity).
+        destruct (Hcross e' rd He' Hpw (ELoad rd None) (or_introl eq_refl)) as [Hw _].
+        cbn [writesR] in Hw; rewrite Zmod.eqb_refl in Hw; discriminate.
+      + destruct (pendWL e' rd) eqn:Hp; [| reflexivity]; exfalso.
+        destruct (Hclean e' He') as [Hw _]; rewrite (pendWL_writes _ _ Hp) in Hw; discriminate.
+    - unfold g'; apply (IntRel_swap _ pre (ELoad rd None)); [reflexivity |].
+      rewrite <- Hg; exact (r_iq _ _ _ _ _ _ _ H).
+    - eapply FUsHold_ext; [| exact (r_fus _ _ _ _ _ _ _ H)]; intros j; rewrite Hg; unfold g'; rewrite !pendIn_app; reflexivity.
+    - pose proof (r_nlt _ _ _ _ _ _ _ H) as Hn; rewrite Hg in Hn; apply NLT_app in Hn; destruct Hn as [Hn1 [[_ Hn2] Hn3]].
+      apply NLT_app; split; [exact Hn1 | split; [split; [intros r Hr; discriminate | exact Hn2] |]].
+      intros e0 r He0 Hp e' [<- | He']; [split; reflexivity | exact (Hn3 e0 r He0 Hp e' (or_intror He'))].
+    - intros x i d Hin; apply (r_route _ _ _ _ _ _ _ H x i d); rewrite Hg.
+      unfold g' in Hin; apply in_app_or in Hin; apply in_or_app; destruct Hin as [Hin | [Heq | Hin]];
+        [left; exact Hin | discriminate | right; right; exact Hin].
+  Qed.
+
   (* ===========================================================================
    * 7. THE STATE AFTER A WRITE-BACK
    * =========================================================================== *)
 
-  Local Abbreviation mkS := (mkIT F xlen narrow ls).
+  Local Abbreviation mkS := (mkIT F xlen narrow nint ls).
 
   Lemma wbUpdO_eq : forall A p lp ib Ls (o : type (Option (FUOutK F xlen))) x,
     o @% "data" = fuSpec F xlen wlen narrow x ->
-    wbUpdO F xlen narrow lps (mkS A (mkCtl p lp ib) Ls) o = mkS (wbArch A x) (mkCtl (bitClrV p (rdOf x)) lp ib) Ls.
+    wbUpdO F xlen narrow nint lps (mkS A (mkCtl p lp ib) Ls) o = mkS (wbArch A x) (mkCtl (bitClrV p (rdOf x)) lp ib) Ls.
   Proof.
     intros A p lp ib Ls [d [v []]] x Hd; cbn in Hd; subst d.
     unfold wbUpdO, mkIT, wbArch; cbn [Fst Snd]; rewrite evalExpr_Or2; reflexivity.

@@ -26,7 +26,9 @@ From Stdlib Require Import String List ZArith Zmod Zmod.Bits Lia Bool Reals.
 From Stdlib Require Import Floats.SpecFloat.
 From Flocq Require Import Core.Core.
 From Guru Require Import Primitives Library Syntax Combinators Notations Semantics.
-From Fpu Require Import FpUtil FpCore FpCoreRef FpUtilLemmas ExpShift IntMulProof.
+From Common Require Import IntMulProof.
+From Common Require Import Util UtilLemmas.
+From Fpu Require Import FpCore FpCoreRef ExpShift.
 From Fpu.FlocqProof Require Import Flags RoundBits NormRound.
 
 Import ListNotations.

@@ -41,12 +41,17 @@
  * `fflags` bits (NV DZ OF UF NX = bits 4..0).  `normRound` first normalizes any wider
  * significand.
  *
- * Units (see `ImplFpuUnits.v` for the staged implementations of the same algorithms):
- * - pipe unit: every family except DIV and SQRT (and the narrow conversions, see `SpecFpu.v`):
- *   ADD/SUB, MUL, FMA (4 variants), MIN/MAX (+ Zfa FMINM/FMAXM), SGNJ*, FCVT to / from integers,
- *   FEQ/FLT/FLE (+ Zfa FLTQ/FLEQ), FCLASS, Zfa FROUND/FROUNDNX.  The operation is the decoded
- *   record `FpOpDK`.  Zfa FLI is a constant (`fliConstE`), not an operation.
- *   `pipeSpec` = `pipeInfoOf`, then the exact significand product (`Mul`), then `pipeFinishCore`.
+ * The operation is the decoded record `FpOpDK`.  Zfa FLI is a constant (`fliConstE`), not an
+ * operation.  The narrow conversions are in `SpecFpu.v`.
+ *
+ * Units, each containing only the circuits of its own families (see `ImplFpuUnits.v` and
+ * `FpuFU.v` for the implementations of the same algorithms):
+ * - FMA unit: ADD/SUB, MUL, FMA (4 variants).  The only unit with a multiplier.
+ *   `fmaSpec` = `fmaInfoOf`, then the exact significand product (`Mul`), then `fmaFinishCore`.
+ * - quick f-result unit: MIN/MAX (+ Zfa FMINM/FMAXM), SGNJ, FCVT from integers, Zfa
+ *   FROUND/FROUNDNX.  Combinational: `quickFSpec` = unpack, then `quickFCore`.
+ * - to-integer unit: FCVT to integers, FEQ/FLT/FLE (+ Zfa FLTQ/FLEQ), FCLASS.  Combinational:
+ *   `toIntSpec` = unpack, then `toIntCore`.
  * - divide unit: `divSpec` = `divInfoOf`, then quotient / sticky from `Div` / `Rem`, then
  *   `divFinishCore`.
  * - square-root unit: `sqrtSpec` = `sqrtInit`, `f + 3` steps of the restoring square-root
@@ -55,7 +60,7 @@
 
 From Stdlib Require Import String List ZArith Zmod Lia.
 From Guru Require Import Primitives Library Syntax Combinators Notations.
-From Fpu Require Import FpUtil.
+From Common Require Import Util.
 
 Unset Implicit Arguments.
 
@@ -151,11 +156,11 @@ Definition FpResK (e f xlen : Z) : Kind :=
     "flags" :: Bit 5
   }.
 
-(* Everything the pipe unit's finish step needs, except the significand product. *)
-Definition PipeInfoK (e f xlen : Z) : Kind :=
+(* Everything the FMA unit's finish step needs, except the significand product. *)
+Definition FmaInfoK (e f : Z) : Kind :=
   STRUCT_TYPE {
-    "op"      :: FpOpDK ;
-    "x"       :: Bit xlen ;
+    "isAdd"   :: Bool ;             (* FADD / FSUB *)
+    "isMul"   :: Bool ;             (* FMUL (neither: an FMA) *)
     "rm"      :: Bit 3 ;
     "a"       :: Bit (f + e + 1) ;
     "b2"      :: Bit (f + e + 1) ;  (* b, negated for FSUB *)
@@ -179,6 +184,30 @@ Definition RpExpK (e : Z) : Kind :=
 
 Definition AlignK (W : Z) : Kind :=
   STRUCT_TYPE { "r" :: Bit W ; "st" :: Bool ; "effSub" :: Bool }.
+
+(* A result before normalisation and rounding: sign, exponent of the top bit, `W`-bit significand
+ * window and sticky bit; or, for special operands (`spec`: a NaN, an infinity or a zero among
+ * them), the finished result `specOut`. *)
+Definition RndPreK (e f W : Z) : Kind :=
+  STRUCT_TYPE {
+    "s"       :: Bool ;
+    "x"       :: Bit (e + 3) ;
+    "sig"     :: Bit W ;
+    "st"      :: Bool ;
+    "spec"    :: Bool ;
+    "specOut" :: FpOutK e f
+  }.
+
+(* What the FMA unit passes from its first finish stage (alignment and addition) to its second
+ * (normalisation and rounding).  The significand window of ADD / SUB (`f + 5` bits) and of MUL
+ * (`2f + 2` bits) sits in the low bits of `pre`'s `2f + 6`-bit window. *)
+Definition FmaMidK (e f : Z) : Kind :=
+  STRUCT_TYPE {
+    "isAdd" :: Bool ;
+    "isMul" :: Bool ;
+    "rm"    :: Bit 3 ;
+    "pre"   :: RndPreK e f (2 * f + 6)
+  }.
 
 Definition DivInfoK (e f : Z) : Kind :=
   STRUCT_TYPE {
@@ -713,7 +742,7 @@ Section FpCore.
   Definition fliConstE (idx : Expr ty (Bit 5)) : Expr ty FB := fliSel idx 0 fliTable.
 
   (* ---------------------------------------------------------------------------
-   * 10. PIPE UNIT (everything except DIV and SQRT)
+   * 10. FMA UNIT (ADD / SUB, MUL, FMA)
    * --------------------------------------------------------------------------- *)
 
   Definition fpRes (o : ty OK) : Expr ty (FpResK e f xlen) :=
@@ -722,7 +751,7 @@ Section FpCore.
   Definition intRes (o : ty (IntOutK xlen)) : Expr ty (FpResK e f xlen) :=
     STRUCT { "res" ::= @cst ty (f + e + 1) 0 ; "xres" ::= ##o`"xres" ; "flags" ::= ##o`"flags" }.
 
-  Definition pipeInfoOf (req : ty (FpReqK e f xlen)) : LetExpr ty (PipeInfoK e f xlen) :=
+  Definition fmaInfoOf (req : ty (FpReqK e f xlen)) : LetExpr ty (FmaInfoK e f) :=
     LetE op      : FpOpDK     <- ##req`"op" ;
     LetE a       : FB         <- ##req`"a" ;
     LetE b       : FB         <- ##req`"b" ;
@@ -732,9 +761,9 @@ Section FpCore.
     LETE ua      : UK         <- fpUnpack a ;
     LETE ub      : UK         <- fpUnpack b2 ;
     LETE uc      : UK         <- fpUnpack c2 ;
-    @RetE ty (PipeInfoK e f xlen) (STRUCT {
-      "op"      ::= #op ;
-      "x"       ::= ##req`"x" ;
+    @RetE ty (FmaInfoK e f) (STRUCT {
+      "isAdd"   ::= ##op`"add" ;
+      "isMul"   ::= ##op`"mul" ;
       "rm"      ::= ##req`"rm" ;
       "a"       ::= #a ;
       "b2"      ::= #b2 ;
@@ -745,10 +774,7 @@ Section FpCore.
       "negProd" ::= And [ ##op`"fma" ; ##op`"negProd" ]
     }).
 
-  Definition pipeFinishCore (info : ty (PipeInfoK e f xlen)) (prod : ty (Bit (2 * f + 2)))
-    : LetExpr ty (FpResK e f xlen) :=
-    LetE op    : FpOpDK     <- ##info`"op" ;
-    LetE x     : Bit xlen   <- ##info`"x" ;
+  Definition fmaFinishCore (info : ty (FmaInfoK e f)) (prod : ty (Bit (2 * f + 2))) : LetExpr ty OK :=
     LetE rm    : Bit 3      <- ##info`"rm" ;
     LetE a     : FB         <- ##info`"a" ;
     LetE b2    : FB         <- ##info`"b2" ;
@@ -757,46 +783,262 @@ Section FpCore.
     LetE ub    : UK         <- ##info`"ub" ;
     LetE uc    : UK         <- ##info`"uc" ;
     LetE negP  : Bool       <- ##info`"negProd" ;
-    LetE isMax : Bool       <- ##op`"isMax" ;
-    LetE nanP  : Bool       <- ##op`"nanProp" ;
-    LetE md    : Bit 2      <- ##op`"mode" ;
-    LetE qt    : Bool       <- ##op`"quiet" ;
-    LetE cvSg  : Bool       <- Not (##op`"unsigned") ;
-    LetE cv64  : Bool       <- ##op`"wide" ;
-    LetE rnx   : Bool       <- ##op`"nx" ;
     LETE oAdd  : OK         <- addCore rm a b2 ua ub ;
     LETE oMul  : OK         <- mulFinish rm ua ub prod ;
     LETE oFma  : OK         <- fmaFinish rm c2 ua ub uc negP prod ;
-    LETE oMm   : OK         <- minMax isMax nanP a b2 ua ub ;
-    LETE oSj   : OK         <- sgnInj md a b2 ;
-    LETE oFI   : IntOutK xlen <- fpToInt rm cvSg cv64 ua ;
-    LETE oIF   : OK         <- intToFp rm cvSg cv64 x ;
-    LETE oCmp  : IntOutK xlen <- fpCompare md qt a b2 ua ub ;
-    LETE oCls  : IntOutK xlen <- fpClass a ua ;
-    LETE oRnd  : OK         <- fpRound rm rnx a ua ;
-    RetE (ITE (##op`"add") (fpRes oAdd)
-         (ITE (##op`"mul") (fpRes oMul)
-         (ITE (##op`"minmax") (fpRes oMm)
-         (ITE (##op`"sgnj") (fpRes oSj)
-         (ITE (##op`"cvtFI") (intRes oFI)
-         (ITE (##op`"cvtIF") (fpRes oIF)
-         (ITE (##op`"cmp") (intRes oCmp)
-         (ITE (##op`"fclass") (intRes oCls)
-         (ITE (##op`"round") (fpRes oRnd)
-         (fpRes oFma)))))))))).
+    RetE (ITE (##info`"isAdd") (#oAdd) (ITE (##info`"isMul") (#oMul) (#oFma))).
 
   (* The `p x p -> 2p` significand product. *)
   Definition sigProduct (siga sigb : ty (Bit (f + 1))) : Expr ty (Bit (2 * f + 2)) :=
     Mul [ zext (f + 1) (2 * f + 2) (#siga) ; zext (f + 1) (2 * f + 2) (#sigb) ].
 
-  Definition pipeSpec (req : ty (FpReqK e f xlen)) : LetExpr ty (FpResK e f xlen) :=
-    LETE info : PipeInfoK e f xlen <- pipeInfoOf req ;
+  Definition fmaSpec (req : ty (FpReqK e f xlen)) : LetExpr ty OK :=
+    LETE info : FmaInfoK e f    <- fmaInfoOf req ;
     LetE ua   : UK              <- ##info`"ua" ;
     LetE ub   : UK              <- ##info`"ub" ;
     LetE siga : Bit (f + 1)     <- ##ua`"sig" ;
     LetE sigb : Bit (f + 1)     <- ##ub`"sig" ;
     LetE prod : Bit (2 * f + 2) <- sigProduct siga sigb ;
-    pipeFinishCore info prod.
+    fmaFinishCore info prod.
+
+  (* ---------------------------------------------------------------------------
+   * 10'. FMA UNIT FINISH IN TWO STAGES
+   *
+   * `fmaFinishCore` as two steps, for a unit that registers between them:
+   * `fmaStage1` does everything up to the unnormalised sum (alignment and addition, and the
+   * special operands), `fmaStage2` normalises and rounds.  `addPre` / `mulPre` / `fmaPre` are
+   * `addCore` / `mulFinish` / `fmaFinish` up to their call of `normRound`; `postRound` is the
+   * rest.  `Proof/FmaStagesProof.v` proves `fmaStage2 (fmaStage1 info prod) = fmaFinishCore
+   * info prod`.
+   * --------------------------------------------------------------------------- *)
+
+  (* Normalise and round, unless the operands were special. *)
+  Definition postRound (W : Z) (rm : ty (Bit 3)) (p : ty (RndPreK e f W)) : LetExpr ty OK :=
+    LetE s    : Bool  <- ##p`"s" ;
+    LetE x    : XK    <- ##p`"x" ;
+    LetE sig  : Bit W <- ##p`"sig" ;
+    LetE st   : Bool  <- ##p`"st" ;
+    LETE nrm  : OK    <- normRound W s x sig st rm ;
+    RetE (ITE (##p`"spec") (##p`"specOut") (#nrm)).
+
+  (* A placeholder for `specOut` when the operands are not special. *)
+  Definition noSpec : Expr ty OK := mkOut qnanE noFlags.
+
+  Definition addPre (rm : ty (Bit 3)) (a b : ty FB) (ua ub : ty UK) : LetExpr ty (RndPreK e f (f + 5)) :=
+    LetE sa     : Bool        <- ##ua`"sign" ;
+    LetE sb     : Bool        <- ##ub`"sign" ;
+    LetE xa     : XK          <- ##ua`"exp" ;
+    LetE xb     : XK          <- ##ub`"exp" ;
+    LetE siga   : Bit (f + 1) <- ##ua`"sig" ;
+    LetE sigb   : Bit (f + 1) <- ##ub`"sig" ;
+    LetE xGt    : Bool        <- Slt (#xb) (#xa) ;
+    LetE xEq    : Bool        <- Eq (#xa) (#xb) ;
+    LetE aBig   : Bool        <- Or [ #xGt ; And [ #xEq ; Not (Ult (#siga) (#sigb)) ] ] ;
+    LetE sBig   : Bool        <- ITE (#aBig) (#sa) (#sb) ;
+    LetE sSm    : Bool        <- ITE (#aBig) (#sb) (#sa) ;
+    LetE xBig   : XK          <- ITE (#aBig) (#xa) (#xb) ;
+    LetE xSm    : XK          <- ITE (#aBig) (#xb) (#xa) ;
+    LetE big    : Bit (f + 5) <- Sll (zext (f + 1) (f + 5) (ITE (#aBig) (#siga) (#sigb))) (cst (f + 5) 3) ;
+    LetE sm     : Bit (f + 5) <- Sll (zext (f + 1) (f + 5) (ITE (#aBig) (#sigb) (#siga))) (cst (f + 5) 3) ;
+    LETE al     : AlignK (f + 5) <-
+                  alignAdd (f + 5) sBig sSm xBig xSm big sm ;
+    LetE r      : Bit (f + 5) <- ##al`"r" ;
+    LetE st     : Bool        <- ##al`"st" ;
+    LetE xR     : XK          <- Add [ #xBig ; cst (e + 3) 1 ] ;
+    LetE sR     : Bool        <- ITE (And [ isZero (#r) ; Not (#st) ]) (Eq (#rm) (cst 3 RmRdn)) (#sBig) ;
+    LetE anyNaN : Bool        <- Or [ ##ua`"nan" ; ##ub`"nan" ] ;
+    LetE anySN  : Bool        <- Or [ ##ua`"snan" ; ##ub`"snan" ] ;
+    LetE infInf : Bool        <- And [ ##ua`"inf" ; ##ub`"inf" ; Not (Eq (#sa) (#sb)) ] ;
+    LetE zz     : Bool        <- And [ ##ua`"zero" ; ##ub`"zero" ] ;
+    LetE zzSign : Bool        <- ITE (Eq (#sa) (#sb)) (#sa) (Eq (#rm) (cst 3 RmRdn)) ;
+    @RetE ty (RndPreK e f (f + 5)) (STRUCT {
+      "s"       ::= #sR ;
+      "x"       ::= #xR ;
+      "sig"     ::= #r ;
+      "st"      ::= #st ;
+      "spec"    ::= Or [ #anyNaN ; ##ua`"inf" ; ##ub`"inf" ; ##ua`"zero" ; ##ub`"zero" ] ;
+      "specOut" ::=
+         ITE (#anyNaN) (mkOut qnanE (mkFlags (#anySN) (ConstBool false) (ConstBool false) (ConstBool false) (ConstBool false)))
+        (ITE (#infInf) (mkOut qnanE (mkFlags (ConstBool true) (ConstBool false) (ConstBool false) (ConstBool false) (ConstBool false)))
+        (ITE (##ua`"inf") (mkOut (#a) noFlags)
+        (ITE (##ub`"inf") (mkOut (#b) noFlags)
+        (ITE (#zz) (mkOut (zeroE (#zzSign)) noFlags)
+        (ITE (##ua`"zero") (mkOut (#b) noFlags)
+        (ITE (##ub`"zero") (mkOut (#a) noFlags)
+        noSpec))))))
+    }).
+
+  Definition mulPre (rm : ty (Bit 3)) (ua ub : ty UK) (prod : ty (Bit (2 * f + 2)))
+    : LetExpr ty (RndPreK e f (2 * f + 2)) :=
+    LetE s      : Bool <- Xor [ ##ua`"sign" ; ##ub`"sign" ] ;
+    LetE xP     : XK   <- Add [ ##ua`"exp" ; ##ub`"exp" ; cst (e + 3) (1 - expOff) ] ;
+    LetE anyNaN : Bool <- Or [ ##ua`"nan" ; ##ub`"nan" ] ;
+    LetE invP   : Bool <- Or [ And [ ##ua`"inf" ; ##ub`"zero" ] ; And [ ##ua`"zero" ; ##ub`"inf" ] ] ;
+    LetE nv     : Bool <- Or [ ##ua`"snan" ; ##ub`"snan" ; #invP ] ;
+    LetE noSt   : Bool <- ConstBool false ;
+    @RetE ty (RndPreK e f (2 * f + 2)) (STRUCT {
+      "s"       ::= #s ;
+      "x"       ::= #xP ;
+      "sig"     ::= #prod ;
+      "st"      ::= #noSt ;
+      "spec"    ::= Or [ #anyNaN ; ##ua`"inf" ; ##ub`"inf" ; ##ua`"zero" ; ##ub`"zero" ] ;
+      "specOut" ::=
+         ITE (Or [ #anyNaN ; #invP ])
+             (mkOut qnanE (mkFlags (#nv) (ConstBool false) (ConstBool false) (ConstBool false) (ConstBool false)))
+        (ITE (Or [ ##ua`"inf" ; ##ub`"inf" ]) (mkOut (infE (#s)) noFlags)
+        (ITE (Or [ ##ua`"zero" ; ##ub`"zero" ]) (mkOut (zeroE (#s)) noFlags)
+        noSpec))
+    }).
+
+  Definition fmaPre (rm : ty (Bit 3)) (c : ty FB) (ua ub uc : ty UK) (negProd : ty Bool)
+    (prod : ty (Bit (2 * f + 2))) : LetExpr ty (RndPreK e f (2 * f + 6)) :=
+    LetE sp     : Bool            <- Xor [ ##ua`"sign" ; ##ub`"sign" ; #negProd ] ;
+    LetE sc     : Bool            <- ##uc`"sign" ;
+    LetE xc     : XK              <- ##uc`"exp" ;
+    LetE top    : Bool            <- bitSet prod (2 * f + 1) ;
+    LetE pn     : Bit (2 * f + 2) <- ITE (#top) (#prod) (Sll (#prod) (cst (2 * f + 2) 1)) ;
+    LetE xp     : XK              <- Add [ ##ua`"exp" ; ##ub`"exp" ;
+                                           ITE (#top) (cst (e + 3) (1 - expOff)) (cst (e + 3) (0 - expOff)) ] ;
+    LetE pext   : Bit (2 * f + 6) <- Sll (zext (2 * f + 2) (2 * f + 6) (#pn)) (cst (2 * f + 6) 3) ;
+    LetE sigc   : Bit (f + 1)     <- ##uc`"sig" ;
+    LetE cext   : Bit (2 * f + 6) <- Sll (zext (f + 1) (2 * f + 6) (#sigc)) (cst (2 * f + 6) (f + 4)) ;
+    LetE xGt    : Bool            <- Slt (#xc) (#xp) ;
+    LetE xEq    : Bool            <- Eq (#xp) (#xc) ;
+    LetE pBig   : Bool            <- Or [ ##uc`"zero" ; #xGt ; And [ #xEq ; Not (Ult (#pext) (#cext)) ] ] ;
+    LetE cz     : Bit (2 * f + 6) <- ITE (##uc`"zero") (cst (2 * f + 6) 0) (#cext) ;
+    LetE sBig   : Bool            <- ITE (#pBig) (#sp) (#sc) ;
+    LetE sSm    : Bool            <- ITE (#pBig) (#sc) (#sp) ;
+    LetE xBig   : XK              <- ITE (#pBig) (#xp) (#xc) ;
+    LetE xSm    : XK              <- ITE (#pBig) (#xc) (#xp) ;
+    LetE big    : Bit (2 * f + 6) <- ITE (#pBig) (#pext) (#cz) ;
+    LetE sm     : Bit (2 * f + 6) <- ITE (#pBig) (#cz) (#pext) ;
+    LETE al     : AlignK (2 * f + 6) <-
+                  alignAdd (2 * f + 6) sBig sSm xBig xSm big sm ;
+    LetE r      : Bit (2 * f + 6) <- ##al`"r" ;
+    LetE st     : Bool            <- ##al`"st" ;
+    LetE xR     : XK              <- Add [ #xBig ; cst (e + 3) 1 ] ;
+    LetE sR     : Bool            <- ITE (And [ isZero (#r) ; Not (#st) ]) (Eq (#rm) (cst 3 RmRdn)) (#sBig) ;
+    LetE anyNaN : Bool <- Or [ ##ua`"nan" ; ##ub`"nan" ; ##uc`"nan" ] ;
+    LetE invP   : Bool <- Or [ And [ ##ua`"inf" ; ##ub`"zero" ] ; And [ ##ua`"zero" ; ##ub`"inf" ] ] ;
+    LetE pInf   : Bool <- Or [ ##ua`"inf" ; ##ub`"inf" ] ;
+    LetE pZero  : Bool <- Or [ ##ua`"zero" ; ##ub`"zero" ] ;
+    LetE infCan : Bool <- And [ #pInf ; ##uc`"inf" ; Not (Eq (#sp) (#sc)) ] ;
+    LetE nvN    : Bool <- Or [ ##ua`"snan" ; ##ub`"snan" ; ##uc`"snan" ; #invP ] ;
+    LetE zSign  : Bool <- ITE (Eq (#sp) (#sc)) (#sp) (Eq (#rm) (cst 3 RmRdn)) ;
+    @RetE ty (RndPreK e f (2 * f + 6)) (STRUCT {
+      "s"       ::= #sR ;
+      "x"       ::= #xR ;
+      "sig"     ::= #r ;
+      "st"      ::= #st ;
+      "spec"    ::= Or [ #anyNaN ; #pInf ; ##uc`"inf" ; #pZero ] ;
+      "specOut" ::=
+         ITE (Or [ #anyNaN ; #invP ])
+             (mkOut qnanE (mkFlags (#nvN) (ConstBool false) (ConstBool false) (ConstBool false) (ConstBool false)))
+        (ITE (#infCan) (mkOut qnanE (mkFlags (ConstBool true) (ConstBool false) (ConstBool false) (ConstBool false) (ConstBool false)))
+        (ITE (#pInf) (mkOut (infE (#sp)) noFlags)
+        (ITE (##uc`"inf") (mkOut (#c) noFlags)
+        (ITE (And [ #pZero ; ##uc`"zero" ]) (mkOut (zeroE (#zSign)) noFlags)
+        (ITE (#pZero) (mkOut (#c) noFlags)
+        noSpec)))))
+    }).
+
+  (* A `W`-bit window in the low bits of the `2f + 6`-bit one, and back. *)
+  Definition widenPre (W : Z) (p : ty (RndPreK e f W)) : Expr ty (RndPreK e f (2 * f + 6)) :=
+    STRUCT { "s" ::= ##p`"s" ; "x" ::= ##p`"x" ; "sig" ::= zext W (2 * f + 6) (##p`"sig") ; "st" ::= ##p`"st" ;
+             "spec" ::= ##p`"spec" ; "specOut" ::= ##p`"specOut" }.
+
+  Definition narrowPre (W : Z) (p : ty (RndPreK e f (2 * f + 6))) : Expr ty (RndPreK e f W) :=
+    STRUCT { "s" ::= ##p`"s" ; "x" ::= ##p`"x" ; "sig" ::= trunc (2 * f + 6) W (##p`"sig") ; "st" ::= ##p`"st" ;
+             "spec" ::= ##p`"spec" ; "specOut" ::= ##p`"specOut" }.
+
+  (* Stage 1: alignment and addition. *)
+  Definition fmaStage1 (info : ty (FmaInfoK e f)) (prod : ty (Bit (2 * f + 2))) : LetExpr ty (FmaMidK e f) :=
+    LetE rm    : Bit 3      <- ##info`"rm" ;
+    LetE a     : FB         <- ##info`"a" ;
+    LetE b2    : FB         <- ##info`"b2" ;
+    LetE c2    : FB         <- ##info`"c2" ;
+    LetE ua    : UK         <- ##info`"ua" ;
+    LetE ub    : UK         <- ##info`"ub" ;
+    LetE uc    : UK         <- ##info`"uc" ;
+    LetE negP  : Bool       <- ##info`"negProd" ;
+    LETE pAdd  : RndPreK e f (f + 5)     <- addPre rm a b2 ua ub ;
+    LETE pMul  : RndPreK e f (2 * f + 2) <- mulPre rm ua ub prod ;
+    LETE pFma  : RndPreK e f (2 * f + 6) <- fmaPre rm c2 ua ub uc negP prod ;
+    @RetE ty (FmaMidK e f) (STRUCT {
+      "isAdd" ::= ##info`"isAdd" ;
+      "isMul" ::= ##info`"isMul" ;
+      "rm"    ::= #rm ;
+      "pre"   ::= ITE (##info`"isAdd") (widenPre (f + 5) pAdd)
+                 (ITE (##info`"isMul") (widenPre (2 * f + 2) pMul) (#pFma))
+    }).
+
+  (* Stage 2: normalisation and rounding. *)
+  Definition fmaStage2 (mid : ty (FmaMidK e f)) : LetExpr ty OK :=
+    LetE rm    : Bit 3                   <- ##mid`"rm" ;
+    LetE pre   : RndPreK e f (2 * f + 6) <- ##mid`"pre" ;
+    LetE pAdd  : RndPreK e f (f + 5)     <- narrowPre (f + 5) pre ;
+    LetE pMul  : RndPreK e f (2 * f + 2) <- narrowPre (2 * f + 2) pre ;
+    LETE oAdd  : OK                      <- postRound (f + 5) rm pAdd ;
+    LETE oMul  : OK                      <- postRound (2 * f + 2) rm pMul ;
+    LETE oFma  : OK                      <- postRound (2 * f + 6) rm pre ;
+    RetE (ITE (##mid`"isAdd") (#oAdd) (ITE (##mid`"isMul") (#oMul) (#oFma))).
+
+  (* ---------------------------------------------------------------------------
+   * 10a. QUICK F-RESULT UNIT (MIN / MAX, SGNJ, FCVT FROM INTEGERS, FROUND)
+   * --------------------------------------------------------------------------- *)
+
+  Definition quickFCore (op : ty FpOpDK) (x : ty (Bit xlen)) (rm : ty (Bit 3)) (a b : ty FB) (ua ub : ty UK)
+    : LetExpr ty OK :=
+    LetE isMax : Bool       <- ##op`"isMax" ;
+    LetE nanP  : Bool       <- ##op`"nanProp" ;
+    LetE md    : Bit 2      <- ##op`"mode" ;
+    LetE cvSg  : Bool       <- Not (##op`"unsigned") ;
+    LetE cv64  : Bool       <- ##op`"wide" ;
+    LetE rnx   : Bool       <- ##op`"nx" ;
+    LETE oMm   : OK         <- minMax isMax nanP a b ua ub ;
+    LETE oSj   : OK         <- sgnInj md a b ;
+    LETE oIF   : OK         <- intToFp rm cvSg cv64 x ;
+    LETE oRnd  : OK         <- fpRound rm rnx a ua ;
+    RetE (ITE (##op`"minmax") (#oMm)
+         (ITE (##op`"sgnj") (#oSj)
+         (ITE (##op`"cvtIF") (#oIF)
+         (#oRnd)))).
+
+  Definition quickFSpec (req : ty (FpReqK e f xlen)) : LetExpr ty OK :=
+    LetE op    : FpOpDK     <- ##req`"op" ;
+    LetE x     : Bit xlen   <- ##req`"x" ;
+    LetE rm    : Bit 3      <- ##req`"rm" ;
+    LetE a     : FB         <- ##req`"a" ;
+    LetE b     : FB         <- ##req`"b" ;
+    LETE ua    : UK         <- fpUnpack a ;
+    LETE ub    : UK         <- fpUnpack b ;
+    quickFCore op x rm a b ua ub.
+
+  (* ---------------------------------------------------------------------------
+   * 10b. TO-INTEGER UNIT (FCVT TO INTEGERS, FEQ / FLT / FLE, FCLASS)
+   * --------------------------------------------------------------------------- *)
+
+  Definition toIntCore (op : ty FpOpDK) (rm : ty (Bit 3)) (a b : ty FB) (ua ub : ty UK)
+    : LetExpr ty (IntOutK xlen) :=
+    LetE md    : Bit 2      <- ##op`"mode" ;
+    LetE qt    : Bool       <- ##op`"quiet" ;
+    LetE cvSg  : Bool       <- Not (##op`"unsigned") ;
+    LetE cv64  : Bool       <- ##op`"wide" ;
+    LETE oFI   : IntOutK xlen <- fpToInt rm cvSg cv64 ua ;
+    LETE oCmp  : IntOutK xlen <- fpCompare md qt a b ua ub ;
+    LETE oCls  : IntOutK xlen <- fpClass a ua ;
+    RetE (ITE (##op`"cvtFI") (#oFI)
+         (ITE (##op`"cmp") (#oCmp)
+         (#oCls))).
+
+  Definition toIntSpec (req : ty (FpReqK e f xlen)) : LetExpr ty (IntOutK xlen) :=
+    LetE op    : FpOpDK     <- ##req`"op" ;
+    LetE rm    : Bit 3      <- ##req`"rm" ;
+    LetE a     : FB         <- ##req`"a" ;
+    LetE b     : FB         <- ##req`"b" ;
+    LETE ua    : UK         <- fpUnpack a ;
+    LETE ub    : UK         <- fpUnpack b ;
+    toIntCore op rm a b ua ub.
 
   (* ---------------------------------------------------------------------------
    * 11. DIVIDE UNIT
@@ -919,18 +1161,60 @@ Section FpCore.
    * 13. WHOLE SINGLE-FORMAT COMPUTE FUNCTION
    * --------------------------------------------------------------------------- *)
 
+  (* The operation's family selects the unit (a family the decoder does not produce goes to
+   * the FMA unit). *)
+  Definition isQuickF (op : ty FpOpDK) : Expr ty Bool :=
+    Or [ ##op`"minmax" ; ##op`"sgnj" ; ##op`"cvtIF" ; ##op`"round" ].
+
+  Definition isToInt (op : ty FpOpDK) : Expr ty Bool :=
+    Or [ ##op`"cvtFI" ; ##op`"cmp" ; ##op`"fclass" ].
+
   Definition fpuCompute (req : ty (FpReqK e f xlen)) : LetExpr ty (FpResK e f xlen) :=
     LetE op  : FpOpDK              <- ##req`"op" ;
-    LETE oP  : FpResK e f xlen     <- pipeSpec req ;
+    LETE oM  : OK                  <- fmaSpec req ;
+    LETE oQ  : OK                  <- quickFSpec req ;
+    LETE oI  : IntOutK xlen        <- toIntSpec req ;
     LETE oD  : OK                  <- divSpec req ;
     LETE oS  : OK                  <- sqrtSpec req ;
-    RetE (ITE (##op`"div") (fpRes oD) (ITE (##op`"sqrt") (fpRes oS) (#oP))).
+    RetE (ITE (##op`"div") (fpRes oD)
+         (ITE (##op`"sqrt") (fpRes oS)
+         (ITE (isQuickF op) (fpRes oQ)
+         (ITE (isToInt op) (intRes oI)
+         (fpRes oM))))).
 
 End FpCore.
 
 (* ===========================================================================
  * 14. CONVERSION BETWEEN FORMATS  (FCVT.fmt2.fmt1)
  * =========================================================================== *)
+
+(* A conversion's value just before rounding to the target format `(e, f)`: sign, exponent, the
+ * top `f + 3` bits of the normalised significand, a sticky bit for the rest, and the class of
+ * the source value. *)
+Definition CvtPreK (e f : Z) : Kind :=
+  STRUCT_TYPE {
+    "s"    :: Bool ;
+    "x"    :: Bit (e + 3) ;
+    "top"  :: Bit (f + 3) ;
+    "st"   :: Bool ;
+    "nan"  :: Bool ;
+    "snan" :: Bool ;
+    "inf"  :: Bool ;
+    "zero" :: Bool
+  }.
+
+(* A widened source before the rebias: `x = xz + off`. *)
+Definition CvtWideK (e f : Z) : Kind :=
+  STRUCT_TYPE {
+    "s"    :: Bool ;
+    "xz"   :: Bit (e + 3) ;
+    "off"  :: Bit (e + 3) ;
+    "top"  :: Bit (f + 3) ;
+    "nan"  :: Bool ;
+    "snan" :: Bool ;
+    "inf"  :: Bool ;
+    "zero" :: Bool
+  }.
 
 Section FpCvt.
   Variable bm : bool.
@@ -969,4 +1253,68 @@ Section FpCvt.
          (ITE (##ua`"inf") (mkOut e2 f2 ty (infE e2 f2 ty (#s)) (noFlags ty))
          (ITE (##ua`"zero") (mkOut e2 f2 ty (zeroE e2 f2 ty (#s)) (noFlags ty))
          (#nrm)))).
+
+  (* `cvtFF` in two parts, for sharing between conversions: `cvtPre` (from the unpacked source
+   * to the value just before rounding) and `cvtPost` below (rounding in the target format).
+   * An unpacked significand has its top bit set, so no normalisation is needed in between. *)
+  Definition cvtPre (ua : ty (FpUnpK e1 f1)) : LetExpr ty (CvtPreK e2 f2) :=
+    LetE s    : Bool         <- ##ua`"sign" ;
+    LetE ex1  : Bit (e1 + 3) <- ##ua`"exp" ;
+    LetE x1   : Bit ew       <- Add [ zext (e1 + 3) ew (Xor [ #ex1 ; cst (e1 + 3) (2 ^ (e1 + 2)) ]) ;
+                                      cst ew (expOff bm e2 - expOff bm e1 - 2 ^ (e1 + 2)) ] ;
+    LetE lo   : Bit ew       <- cst ew (fpEmin e2 - (f2 + 4) + expOff bm e2) ;
+    LetE hi   : Bit ew       <- cst ew (fpEmax e2 + 1 + expOff bm e2) ;
+    LetE below : Bool        <- Slt (#x1) (#lo) ;
+    LetE above : Bool        <- Slt (#hi) (#x1) ;
+    LetE xc   : Bit ew       <- ITE (#below) (#lo) (ITE (#above) (#hi) (#x1)) ;
+    LetE x2   : Bit (e2 + 3) <- trunc ew (e2 + 3) (#xc) ;
+    LetE sig1 : Bit (f1 + 1) <- ##ua`"sig" ;
+    LetE wsig : Bit ww       <- Sll (zext (f1 + 1) ww (#sig1)) (cst ww (ww - (f1 + 1))) ;
+    LetE top  : Bit (f2 + 3) <- trunc ww (f2 + 3) (Srl (#wsig) (cst ww (ww - (f2 + 3)))) ;
+    LetE st   : Bool         <- isNotZero (And [ #wsig ; cst ww (2 ^ (ww - (f2 + 3)) - 1) ]) ;
+    RetE (STRUCT { "s" ::= #s ; "x" ::= #x2 ; "top" ::= #top ; "st" ::= #st ;
+                   "nan" ::= ##ua`"nan" ; "snan" ::= ##ua`"snan" ;
+                   "inf" ::= ##ua`"inf" ; "zero" ::= ##ua`"zero" } : Expr ty (CvtPreK e2 f2)).
+
+  (* Widening (`e1 <= e2`, `f1 <= f2`): the unpacked source extended to the target's widths, with
+   * no logic besides the flip of the exponent's top bit (its sign extension, completed by adding
+   * `off`).  Every such value fits in the target, so there is no exponent clamp and no sticky
+   * bit.  `cvtWideFin` below adds `off`; together they are `cvtPre` (`cvtPre_widen`). *)
+  Definition cvtWiden (ua : ty (FpUnpK e1 f1)) : LetExpr ty (CvtWideK e2 f2) :=
+    LetE ex1  : Bit (e1 + 3) <- ##ua`"exp" ;
+    LetE sig1 : Bit (f1 + 1) <- ##ua`"sig" ;
+    RetE (STRUCT { "s"   ::= ##ua`"sign" ;
+                   "xz"  ::= zext (e1 + 3) (e2 + 3) (Xor [ #ex1 ; cst (e1 + 3) (2 ^ (e1 + 2)) ]) ;
+                   "off" ::= @cst ty (e2 + 3) (expOff bm e2 - expOff bm e1 - 2 ^ (e1 + 2)) ;
+                   "top" ::= Sll (zext (f1 + 1) (f2 + 3) (#sig1)) (cst (f2 + 3) (f2 + 2 - f1)) ;
+                   "nan" ::= ##ua`"nan" ; "snan" ::= ##ua`"snan" ;
+                   "inf" ::= ##ua`"inf" ; "zero" ::= ##ua`"zero" } : Expr ty (CvtWideK e2 f2)).
 End FpCvt.
+
+Section FpCvtPost.
+  Variable bm : bool.
+  Variable e f : Z.
+  Variable ty : Kind -> Type.
+
+  (* The rebias of a widened value: one adder, shared by all source formats. *)
+  Definition cvtWideFin (w : ty (CvtWideK e f)) : LetExpr ty (CvtPreK e f) :=
+    RetE (STRUCT { "s"   ::= ##w`"s" ;
+                   "x"   ::= Add [ ##w`"xz" ; ##w`"off" ] ;
+                   "top" ::= ##w`"top" ;
+                   "st"  ::= Const ty Bool false ;
+                   "nan" ::= ##w`"nan" ; "snan" ::= ##w`"snan" ;
+                   "inf" ::= ##w`"inf" ; "zero" ::= ##w`"zero" } : Expr ty (CvtPreK e f)).
+
+  Definition cvtPost (rm : ty (Bit 3)) (p : ty (CvtPreK e f)) : LetExpr ty (FpOutK e f) :=
+    LetE s   : Bool        <- ##p`"s" ;
+    LetE x   : Bit (e + 3) <- ##p`"x" ;
+    LetE top : Bit (f + 3) <- ##p`"top" ;
+    LetE st  : Bool        <- ##p`"st" ;
+    LETE rp  : FpOutK e f  <- roundPack bm e f ty s x top st rm ;
+    RetE (ITE (##p`"nan")
+              (mkOut e f ty (qnanE e f ty)
+                     (mkFlags ty (##p`"snan") (ConstBool false) (ConstBool false) (ConstBool false) (ConstBool false)))
+         (ITE (##p`"inf") (mkOut e f ty (infE e f ty (#s)) (noFlags ty))
+         (ITE (##p`"zero") (mkOut e f ty (zeroE e f ty (#s)) (noFlags ty))
+         (#rp)))).
+End FpCvtPost.

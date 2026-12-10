@@ -24,7 +24,9 @@
 
 From Stdlib Require Import String List ZArith Zmod Zmod.Bits Lia Bool.
 From Guru Require Import Primitives Library Syntax Combinators Notations Semantics.
-From Fpu Require Import FpUtil FpCore FpCoreRef FpUtilLemmas ExpShift FpCoreRefProof IntMulProof.
+From Common Require Import IntMulProof.
+From Common Require Import Util UtilLemmas.
+From Fpu Require Import FpCore FpCoreRef ExpShift FpCoreRefProof.
 From Fpu.FlocqProof Require Import Flags.
 
 Import ListNotations.

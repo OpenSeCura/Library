@@ -40,7 +40,7 @@
 
 From Stdlib Require Import String List ZArith Znumtheory Zmod Zmod.Bits Lia Bool Eqdep_dec.
 From Guru Require Import Primitives Library Syntax Combinators Notations Semantics Composition Theorems HelperLemmas ActionSim.
-From Fpu Require Export ShiftFifoLemmas ImplStaged.
+From Common Require Export ShiftFifoLemmas ImplStaged.
 
 Unset Implicit Arguments.
 Unset Strict Implicit.

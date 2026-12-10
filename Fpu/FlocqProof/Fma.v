@@ -30,7 +30,9 @@ From Stdlib Require Import String List ZArith Zmod Zmod.Bits Reals Lia Lra Bool.
 From Stdlib Require Import Floats.SpecFloat.
 From Flocq Require Import Core.Core Calc.Bracket IEEE754.BinarySingleNaN IEEE754.Binary IEEE754.Bits.
 From Guru Require Import Primitives Library Syntax Combinators Notations Semantics.
-From Fpu Require Import FpUtil FpCore FpCoreRef FpUtilLemmas ExpShift IntMulProof.
+From Common Require Import IntMulProof.
+From Common Require Import Util UtilLemmas.
+From Fpu Require Import FpCore FpCoreRef ExpShift.
 From Fpu.FlocqProof Require Import Glue Flags Decode RoundBits RoundLoc RoundCore NormRound Unpack FmaAlign.
 
 Import ListNotations.
@@ -138,44 +140,47 @@ Section Fma.
   Local Abbreviation XK := (Bit (e + 3)).
   Local Abbreviation WF := (2 * f + 6).
 
-  Local Abbreviation iRm := (fun (i : type (PipeInfoK e f xlen)) => i.(Snd).(Snd).(Fst)).
-  Local Abbreviation iC2 := (fun (i : type (PipeInfoK e f xlen)) => i.(Snd).(Snd).(Snd).(Snd).(Snd).(Fst)).
-  Local Abbreviation iUa := (fun (i : type (PipeInfoK e f xlen)) => i.(Snd).(Snd).(Snd).(Snd).(Snd).(Snd).(Fst)).
-  Local Abbreviation iUb := (fun (i : type (PipeInfoK e f xlen)) => i.(Snd).(Snd).(Snd).(Snd).(Snd).(Snd).(Snd).(Fst)).
-  Local Abbreviation iUc := (fun (i : type (PipeInfoK e f xlen)) => i.(Snd).(Snd).(Snd).(Snd).(Snd).(Snd).(Snd).(Snd).(Fst)).
-  Local Abbreviation iNp := (fun (i : type (PipeInfoK e f xlen)) => i.(Snd).(Snd).(Snd).(Snd).(Snd).(Snd).(Snd).(Snd).(Snd).(Fst)).
+  Local Abbreviation iRm := (fun (i : type (FmaInfoK e f)) => i.(Snd).(Snd).(Fst)).
+  Local Abbreviation iC2 := (fun (i : type (FmaInfoK e f)) => i.(Snd).(Snd).(Snd).(Snd).(Snd).(Fst)).
+  Local Abbreviation iUa := (fun (i : type (FmaInfoK e f)) => i.(Snd).(Snd).(Snd).(Snd).(Snd).(Snd).(Fst)).
+  Local Abbreviation iUb := (fun (i : type (FmaInfoK e f)) => i.(Snd).(Snd).(Snd).(Snd).(Snd).(Snd).(Snd).(Fst)).
+  Local Abbreviation iUc := (fun (i : type (FmaInfoK e f)) => i.(Snd).(Snd).(Snd).(Snd).(Snd).(Snd).(Snd).(Snd).(Fst)).
+  Local Abbreviation iNp := (fun (i : type (FmaInfoK e f)) => i.(Snd).(Snd).(Snd).(Snd).(Snd).(Snd).(Snd).(Snd).(Snd).(Fst)).
 
   Definition flipC (n : bool) (c : bits W) : bits W :=
     evalExpr (flipSign e f type (And [ConstBool true; ConstBool n]) c).
 
-  Local Abbreviation infoOf := (fun np na rm a b c => evalLetExpr (pipeInfoOf false e f xlen type (reqFma np na rm a b c))).
+  Local Abbreviation infoOf := (fun np na rm a b c => evalLetExpr (fmaInfoOf false e f xlen type (reqFma np na rm a b c))).
 
   Lemma core_top_res : forall np na rm a b c, (ffmaRef np na rm a b c) @% "res" =
-    (evalLetExpr (pipeSpec false e f xlen wlen type (reqFma np na rm a b c))) @% "res".
+    (evalLetExpr (fmaSpec false e f xlen type (reqFma np na rm a b c))) @% "res".
   Proof. intros; exact eq_refl. Qed.
 
   Lemma core_top_flags : forall np na rm a b c, (ffmaRef np na rm a b c) @% "flags" =
-    (evalLetExpr (pipeSpec false e f xlen wlen type (reqFma np na rm a b c))) @% "flags".
+    (evalLetExpr (fmaSpec false e f xlen type (reqFma np na rm a b c))) @% "flags".
   Proof. intros; exact eq_refl. Qed.
 
   Lemma core_pipe : forall req : type (FpReqK e f xlen),
-    evalLetExpr (pipeSpec false e f xlen wlen type req) =
-    evalLetExpr (pipeFinishCore false e f xlen wlen type (evalLetExpr (pipeInfoOf false e f xlen type req))
-       (evalExpr (sigProduct f type (uSig (iUa (evalLetExpr (pipeInfoOf false e f xlen type req))))
-                                    (uSig (iUb (evalLetExpr (pipeInfoOf false e f xlen type req))))))).
-  Proof. intros. unfold pipeSpec. do 6 (rewrite evalLetExpr_LetEx; cbv beta). reflexivity. Qed.
+    evalLetExpr (fmaSpec false e f xlen type req) =
+    evalLetExpr (fmaFinishCore false e f type (evalLetExpr (fmaInfoOf false e f xlen type req))
+       (evalExpr (sigProduct f type (uSig (iUa (evalLetExpr (fmaInfoOf false e f xlen type req))))
+                                    (uSig (iUb (evalLetExpr (fmaInfoOf false e f xlen type req))))))).
+  Proof. intros. unfold fmaSpec. do 6 (rewrite evalLetExpr_LetEx; cbv beta). reflexivity. Qed.
 
-  Lemma core_fin_res : forall np na (i : type (PipeInfoK e f xlen)) prod, i.(Fst) = opFma np na ->
-    (evalLetExpr (pipeFinishCore false e f xlen wlen type i prod)) @% "res" =
+  (* Neither an addition nor a multiplication: the FMA result. *)
+  Lemma core_fin_res : forall (i : type (FmaInfoK e f)) prod, i.(Fst) = false -> i.(Snd).(Fst) = false ->
+    (evalLetExpr (fmaFinishCore false e f type i prod)) @% "res" =
     (evalLetExpr (fmaFinish false e f type (iRm i) (iC2 i) (iUa i) (iUb i) (iUc i) (iNp i) prod)).(Fst).
-  Proof. intros np na [op i] prod H; cbn [Fst] in H; subst op. exact eq_refl. Qed.
+  Proof. intros [ia [im i]] prod H1 H2; cbn [Fst Snd] in H1, H2; subst ia im. exact eq_refl. Qed.
 
-  Lemma core_fin_flags : forall np na (i : type (PipeInfoK e f xlen)) prod, i.(Fst) = opFma np na ->
-    (evalLetExpr (pipeFinishCore false e f xlen wlen type i prod)) @% "flags" =
+  Lemma core_fin_flags : forall (i : type (FmaInfoK e f)) prod, i.(Fst) = false -> i.(Snd).(Fst) = false ->
+    (evalLetExpr (fmaFinishCore false e f type i prod)) @% "flags" =
     (evalLetExpr (fmaFinish false e f type (iRm i) (iC2 i) (iUa i) (iUb i) (iUc i) (iNp i) prod)).(Snd).(Fst).
-  Proof. intros np na [op i] prod H; cbn [Fst] in H; subst op. exact eq_refl. Qed.
+  Proof. intros [ia [im i]] prod H1 H2; cbn [Fst Snd] in H1, H2; subst ia im. exact eq_refl. Qed.
 
-  Lemma info_op : forall np na rm a b c, (infoOf np na rm a b c).(Fst) = opFma np na.
+  Lemma info_add : forall np na rm a b c, (infoOf np na rm a b c).(Fst) = false.
+  Proof. intros; exact eq_refl. Qed.
+  Lemma info_mul : forall np na rm a b c, (infoOf np na rm a b c).(Snd).(Fst) = false.
   Proof. intros; exact eq_refl. Qed.
   Lemma info_rm : forall np na rm a b c, iRm (infoOf np na rm a b c) = rm.
   Proof. intros; exact eq_refl. Qed.
@@ -209,7 +214,7 @@ Section Fma.
   Proof.
     intros np na rm a b c c2 prodF.
     rewrite core_top_res, core_top_flags, !core_pipe.
-    rewrite (core_fin_res np na), (core_fin_flags np na) by apply info_op.
+    rewrite core_fin_res, core_fin_flags by (apply info_add || apply info_mul).
     rewrite !info_rm, !info_c2, !info_ua, !info_ub, !info_uc, !info_np, !flip0.
     split; reflexivity.
   Qed.

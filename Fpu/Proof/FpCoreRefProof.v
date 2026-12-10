@@ -30,11 +30,13 @@
 
 From Stdlib Require Import String List ZArith Zmod Zmod.Bits Lia Bool.
 From Guru Require Import Primitives Library Syntax Combinators Notations Semantics.
-From Fpu Require Import FpUtil FpCore FpCoreRef FpUtilLemmas ExpShift FpuUnitsProof.
+From Common Require Import Util UtilLemmas.
+From Fpu Require Import FpCore FpCoreRef ExpShift FpuUnitsProof.
 
 Import ListNotations.
 Local Open Scope Z_scope.
 Local Open Scope string_scope.
+Local Open Scope guru_scope.
 
 Section Equiv.
   Variable e f xlen wlen : Z.
@@ -265,7 +267,7 @@ Section Equiv.
   Qed.
 
   (* Rewrites that move the shift out of exponent expressions. *)
-  Lemma rd_exp_ukS : forall u, evalExpr (ReadStruct (Var type (FpUnpK e f) (ukS u)) (@Build_FinType 7 5 I)) = sh (uexp u).
+  Lemma rd_exp_ukS : forall u, evalExpr ((Var type (FpUnpK e f) (ukS u))`"exp") = sh (uexp u).
   Proof. intros; exact eq_refl. Qed.
 
   (* `rd_exp_ukS` by `change` on the goal's own terms (much faster than `rewrite` with evars). *)
@@ -415,11 +417,11 @@ Section Equiv.
   Qed.
 
   Lemma xp_sh : forall ua ub (t : bool),
-    evalExpr (Add [ReadStruct (Var type (FpUnpK e f) (ukS ua)) (@Build_FinType 7 5 I);
-                   ReadStruct (Var type (FpUnpK e f) (ukS ub)) (@Build_FinType 7 5 I);
+    evalExpr (Add [(Var type (FpUnpK e f) (ukS ua))`"exp";
+                   (Var type (FpUnpK e f) (ukS ub))`"exp";
                    ITE (Var type Bool t) (cst W (1 - expOff true e)) (cst W (0 - expOff true e))]) =
-    sh (evalExpr (Add [ReadStruct (Var type (FpUnpK e f) ua) (@Build_FinType 7 5 I);
-                       ReadStruct (Var type (FpUnpK e f) ub) (@Build_FinType 7 5 I);
+    sh (evalExpr (Add [(Var type (FpUnpK e f) ua)`"exp";
+                       (Var type (FpUnpK e f) ub)`"exp";
                        ITE (Var type Bool t) (cst W (1 - expOff false e)) (cst W (0 - expOff false e))])).
   Proof.
     intros ua ub [|].
@@ -432,8 +434,8 @@ Section Equiv.
   Qed.
 
   Lemma xp_val : forall ua ub (t : bool),
-    evalExpr (Add [ReadStruct (Var type (FpUnpK e f) ua) (@Build_FinType 7 5 I);
-                   ReadStruct (Var type (FpUnpK e f) ub) (@Build_FinType 7 5 I);
+    evalExpr (Add [(Var type (FpUnpK e f) ua)`"exp";
+                   (Var type (FpUnpK e f) ub)`"exp";
                    ITE (Var type Bool t) (cst W (1 - expOff false e)) (cst W (0 - expOff false e))]) =
     Zmod.of_Z _ (Zmod.signed (uexp ua) + Zmod.signed (uexp ub) + (if t then 1 else 0)).
   Proof.
@@ -446,8 +448,8 @@ Section Equiv.
   Qed.
 
   Lemma IR_xp : forall ua ub (t : bool), URng ua -> URng ub ->
-    IR (evalExpr (Add [ReadStruct (Var type (FpUnpK e f) ua) (@Build_FinType 7 5 I);
-                       ReadStruct (Var type (FpUnpK e f) ub) (@Build_FinType 7 5 I);
+    IR (evalExpr (Add [(Var type (FpUnpK e f) ua)`"exp";
+                       (Var type (FpUnpK e f) ub)`"exp";
                        ITE (Var type Bool t) (cst W (1 - expOff false e)) (cst W (0 - expOff false e))])).
   Proof.
     intros ua ub t Ha Hb; unfold URng in *; rewrite xp_val; apply IR_k; destruct t; lia.
@@ -455,14 +457,14 @@ Section Equiv.
 
   Lemma IR_fma_xR : forall (c t : bool) ua ub uc k, URng ua -> URng ub -> URng uc -> 0 <= k <= 2 * f + 6 ->
     IR (Zmod.sub (evalExpr (Add [Var type (Bit W) (evalExpr (ITE (Var type Bool c)
-            (Var type (Bit W) (evalExpr (Add [ReadStruct (Var type (FpUnpK e f) ua) (@Build_FinType 7 5 I);
-                       ReadStruct (Var type (FpUnpK e f) ub) (@Build_FinType 7 5 I);
+            (Var type (Bit W) (evalExpr (Add [(Var type (FpUnpK e f) ua)`"exp";
+                       (Var type (FpUnpK e f) ub)`"exp";
                        ITE (Var type Bool t) (cst W (1 - expOff false e)) (cst W (0 - expOff false e))])))
             (Var type (Bit W) (uexp uc)))); cst W 1])) (Zmod.of_Z _ k)).
   Proof.
     intros c t ua ub uc k Ha Hb Hc Hk; unfold URng in *; destruct c.
-    - change (IR (Zmod.sub (Zmod.add (Zmod.add Zmod.zero (evalExpr (Add [ReadStruct (Var type (FpUnpK e f) ua) (@Build_FinType 7 5 I);
-                       ReadStruct (Var type (FpUnpK e f) ub) (@Build_FinType 7 5 I);
+    - change (IR (Zmod.sub (Zmod.add (Zmod.add Zmod.zero (evalExpr (Add [(Var type (FpUnpK e f) ua)`"exp";
+                       (Var type (FpUnpK e f) ub)`"exp";
                        ITE (Var type Bool t) (cst W (1 - expOff false e)) (cst W (0 - expOff false e))]))) (Zmod.of_Z _ 1)) (Zmod.of_Z _ k))).
       rewrite xp_val; apply IR_add1_k with (Wd := 2 * f + 6); [lia | |];
         (rewrite (signed_of_Z_small W ltac:(lia)); [| rewrite pW8; destruct t; lia]); destruct t; lia.
@@ -552,9 +554,9 @@ Section Equiv.
   Qed.
 
   Lemma odd_sh : forall u,
-    evalExpr (bitSet (ty := type) (evalExpr (Add [ReadStruct (Var type (FpUnpK e f) (ukS u)) (@Build_FinType 7 5 I);
+    evalExpr (bitSet (ty := type) (evalExpr (Add [(Var type (FpUnpK e f) (ukS u))`"exp";
                                                 cst W (expOff true e)])) 0) =
-    evalExpr (bitSet (ty := type) (evalExpr (Add [ReadStruct (Var type (FpUnpK e f) u) (@Build_FinType 7 5 I);
+    evalExpr (bitSet (ty := type) (evalExpr (Add [(Var type (FpUnpK e f) u)`"exp";
                                                 cst W (expOff false e)])) 0).
   Proof.
     intros u; rewrite !bitSet0_odd; shtac.
@@ -653,23 +655,23 @@ Section Equiv.
    * (d) ASSEMBLY
    * --------------------------------------------------------------------------- *)
 
-  Definition pua (p : type (PipeInfoK e f xlen)) : type (FpUnpK e f) := p.(Snd).(Snd).(Snd).(Snd).(Snd).(Snd).(Fst).
-  Definition pub (p : type (PipeInfoK e f xlen)) : type (FpUnpK e f) := p.(Snd).(Snd).(Snd).(Snd).(Snd).(Snd).(Snd).(Fst).
-  Definition puc (p : type (PipeInfoK e f xlen)) : type (FpUnpK e f) := p.(Snd).(Snd).(Snd).(Snd).(Snd).(Snd).(Snd).(Snd).(Fst).
-  Definition piS (p : type (PipeInfoK e f xlen)) : type (PipeInfoK e f xlen) :=
+  Definition pua (p : type (FmaInfoK e f)) : type (FpUnpK e f) := p.(Snd).(Snd).(Snd).(Snd).(Snd).(Snd).(Fst).
+  Definition pub (p : type (FmaInfoK e f)) : type (FpUnpK e f) := p.(Snd).(Snd).(Snd).(Snd).(Snd).(Snd).(Snd).(Fst).
+  Definition puc (p : type (FmaInfoK e f)) : type (FpUnpK e f) := p.(Snd).(Snd).(Snd).(Snd).(Snd).(Snd).(Snd).(Snd).(Fst).
+  Definition piS (p : type (FmaInfoK e f)) : type (FmaInfoK e f) :=
     (p.(Fst) ,, (p.(Snd).(Fst) ,, (p.(Snd).(Snd).(Fst) ,, (p.(Snd).(Snd).(Snd).(Fst) ,,
     (p.(Snd).(Snd).(Snd).(Snd).(Fst) ,, (p.(Snd).(Snd).(Snd).(Snd).(Snd).(Fst) ,,
     (ukS (pua p) ,, (ukS (pub p) ,, (ukS (puc p) ,,
     (p.(Snd).(Snd).(Snd).(Snd).(Snd).(Snd).(Snd).(Snd).(Snd).(Fst) ,, tt)))))))))).
 
-  Lemma pipeInfoOf_eq : forall req,
-    evalLetExpr (pipeInfoOf true e f xlen type req) = piS (evalLetExpr (pipeInfoOf false e f xlen type req)).
-  Proof. intros; unfold pipeInfoOf; cbn [evalLetExpr]; rewrite !fpUnpack_shift; exact eq_refl. Qed.
+  Lemma fmaInfoOf_eq : forall req,
+    evalLetExpr (fmaInfoOf true e f xlen type req) = piS (evalLetExpr (fmaInfoOf false e f xlen type req)).
+  Proof. intros; unfold fmaInfoOf; cbn [evalLetExpr]; rewrite !fpUnpack_shift; exact eq_refl. Qed.
 
-  Lemma pipeFinishCore_eq : forall info prod, URng (pua info) -> URng (pub info) -> URng (puc info) ->
-    evalLetExpr (pipeFinishCore true e f xlen wlen type (piS info) prod) = evalLetExpr (pipeFinishCore false e f xlen wlen type info prod).
+  Lemma fmaFinishCore_eq : forall info prod, URng (pua info) -> URng (pub info) -> URng (puc info) ->
+    evalLetExpr (fmaFinishCore true e f type (piS info) prod) = evalLetExpr (fmaFinishCore false e f type info prod).
   Proof.
-    intros info prod Ha Hb Hc; unfold pipeFinishCore; cbn [evalLetExpr].
+    intros info prod Ha Hb Hc; unfold fmaFinishCore; cbn [evalLetExpr].
     match goal with |- context [addCore true e f type ?rm ?a ?b ?ut ?vt] =>
     match goal with |- context [addCore false e f type _ _ _ ?u ?v] =>
       change ut with (ukS u); change vt with (ukS v); rewrite (addCore_eq rm a b u v Ha Hb) end end.
@@ -680,33 +682,45 @@ Section Equiv.
     match goal with |- context [fmaFinish false e f type _ _ ?u ?v ?w _ _] =>
       change ut with (ukS u); change vt with (ukS v); change wt with (ukS w);
       rewrite (fmaFinish_eq rm c u v w np pr Ha Hb Hc) end end.
-    match goal with |- context [minMax e f type ?im ?np ?a ?b ?ut ?vt] =>
-    match goal with |- context [minMax e f type _ _ _ _ ?u ?v] =>
-      tryif constr_eq ut u then fail else
-      (change ut with (ukS u); change vt with (ukS v); rewrite (minMax_ukS im np a b u v)) end end.
-    match goal with |- context [fpToInt true e f xlen wlen type ?rm ?sg ?w ?ut] =>
-    match goal with |- context [fpToInt false e f xlen wlen type _ _ _ ?u] =>
-      change ut with (ukS u); rewrite (fpToInt_eq rm sg w u Ha) end end.
-    rewrite intToFp_eq.
-    match goal with |- context [fpCompare e f xlen type ?k ?q ?a ?b ?ut ?vt] =>
-    match goal with |- context [fpCompare e f xlen type _ _ _ _ ?u ?v] =>
-      tryif constr_eq ut u then fail else
-      (change ut with (ukS u); change vt with (ukS v); rewrite (fpCompare_ukS k q a b u v)) end end.
-    match goal with |- context [fpClass e f xlen type ?a ?ut] =>
-    match goal with |- context [fpClass e f xlen type _ ?u] =>
-      tryif constr_eq ut u then fail else (change ut with (ukS u); rewrite (fpClass_ukS a u)) end end.
-    match goal with |- context [fpRound true e f type ?rm ?nx ?a ?ut] =>
-    match goal with |- context [fpRound false e f type _ _ _ ?u] =>
-      change ut with (ukS u); rewrite (fpRound_eq rm nx a u Ha) end end.
     exact eq_refl.
   Qed.
 
-  Lemma pipeSpec_eq : forall req,
-    evalLetExpr (pipeSpec true e f xlen wlen type req) = evalLetExpr (pipeSpec false e f xlen wlen type req).
+  Lemma fmaSpec_eq : forall req,
+    evalLetExpr (fmaSpec true e f xlen type req) = evalLetExpr (fmaSpec false e f xlen type req).
   Proof.
-    intros req; unfold pipeSpec; cbn [evalLetExpr]; rewrite pipeInfoOf_eq.
-    rewrite pipeFinishCore_eq by apply unpack_URng.
+    intros req; unfold fmaSpec; cbn [evalLetExpr]; rewrite fmaInfoOf_eq.
+    rewrite fmaFinishCore_eq by apply unpack_URng.
     exact eq_refl.
+  Qed.
+
+  Lemma quickFCore_eq : forall op x rm a b ua ub, URng ua ->
+    evalLetExpr (quickFCore true e f xlen wlen type op x rm a b (ukS ua) (ukS ub)) =
+    evalLetExpr (quickFCore false e f xlen wlen type op x rm a b ua ub).
+  Proof.
+    intros op x rm a b ua ub Ha; unfold quickFCore; cbn [evalLetExpr].
+    rewrite minMax_ukS, intToFp_eq, (fpRound_eq _ _ _ _ Ha); exact eq_refl.
+  Qed.
+
+  Lemma quickFSpec_eq : forall req,
+    evalLetExpr (quickFSpec true e f xlen wlen type req) = evalLetExpr (quickFSpec false e f xlen wlen type req).
+  Proof.
+    intros req; unfold quickFSpec; cbn [evalLetExpr]; rewrite !fpUnpack_shift.
+    apply quickFCore_eq, unpack_URng.
+  Qed.
+
+  Lemma toIntCore_eq : forall op rm a b ua ub, URng ua ->
+    evalLetExpr (toIntCore true e f xlen wlen type op rm a b (ukS ua) (ukS ub)) =
+    evalLetExpr (toIntCore false e f xlen wlen type op rm a b ua ub).
+  Proof.
+    intros op rm a b ua ub Ha; unfold toIntCore; cbn [evalLetExpr].
+    rewrite (fpToInt_eq _ _ _ _ Ha), fpCompare_ukS, fpClass_ukS; exact eq_refl.
+  Qed.
+
+  Lemma toIntSpec_eq : forall req,
+    evalLetExpr (toIntSpec true e f xlen wlen type req) = evalLetExpr (toIntSpec false e f xlen wlen type req).
+  Proof.
+    intros req; unfold toIntSpec; cbn [evalLetExpr]; rewrite !fpUnpack_shift.
+    apply toIntCore_eq, unpack_URng.
   Qed.
 
   Lemma divInfoOf_eq : forall req,
@@ -732,7 +746,7 @@ Section Equiv.
   Theorem fpuCompute_bm_equiv : forall req,
     evalLetExpr (fpuCompute false e f xlen wlen type req) = evalLetExpr (fpuCompute true e f xlen wlen type req).
   Proof.
-    intros req; unfold fpuCompute; cbn [evalLetExpr]; rewrite pipeSpec_eq, divSpec_eq, sqrtSpec_eq; exact eq_refl.
+    intros req; unfold fpuCompute; cbn [evalLetExpr]; rewrite fmaSpec_eq, quickFSpec_eq, toIntSpec_eq, divSpec_eq, sqrtSpec_eq; exact eq_refl.
   Qed.
 End Equiv.
 

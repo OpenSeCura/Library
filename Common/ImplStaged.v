@@ -34,7 +34,7 @@
 
 From Stdlib Require Import String List ZArith Znumtheory Zmod Zmod.Bits Lia Bool Eqdep_dec.
 From Guru Require Import Primitives Library Syntax Combinators Notations Composition.
-From Fpu Require Export ShiftFifo.
+From Common Require Export ShiftFifo.
 
 Unset Implicit Arguments.
 Unset Strict Implicit.

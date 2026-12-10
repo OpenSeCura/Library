@@ -50,7 +50,8 @@
 
 From Stdlib Require Import String List ZArith Zmod Lia.
 From Guru Require Import Primitives Library Syntax Combinators Notations Composition Semantics.
-From Fpu Require Import FpUtil FpCore FpuArch.
+From Common Require Import Util.
+From Fpu Require Import FpCore FpuArch.
 
 Unset Implicit Arguments.
 
@@ -156,6 +157,19 @@ Section SpecFpu.
     (* Results that go to an integer register. *)
     Definition opWritesXE (op : ty (FpuOpK narrow)) : Expr ty Bool :=
       Or [ #op `? "cvtFI" ; #op `? "cmp" ; #op `? "fclass" ].
+
+    (* The source registers an operation reads.  `rs1`: every family but `cvtIF` (its operand is
+     * the integer `x`).  `rs2`: `add`, `mul`, `fma`, `div`, `minmax`, `sgnj`, `cmp`.  `rs3`:
+     * `fma`.  Each is stated by the families that do not read the register, so that an
+     * operation of no family counts as reading all three. *)
+    Definition usesRs1E (op : Expr ty (FpuOpK narrow)) : Expr ty Bool := Not (op `? "cvtIF").
+
+    Definition usesRs2E (op : Expr ty (FpuOpK narrow)) : Expr ty Bool :=
+      Not (Or [ op `? "sqrt" ; op `? "fclass" ; op `? "cvtFI" ; op `? "cvtIF" ; op `? "round" ; op `? "cvtN" ]).
+
+    Definition usesRs3E (op : Expr ty (FpuOpK narrow)) : Expr ty Bool :=
+      Not (Or [ op `? "add" ; op `? "mul" ; op `? "div" ; op `? "sqrt" ; op `? "minmax" ; op `? "sgnj" ;
+                op `? "cmp" ; op `? "fclass" ; op `? "cvtFI" ; op `? "cvtIF" ; op `? "round" ; op `? "cvtN" ]).
 
     (* Box a narrow load / move into a register (`FLH`, `FMV.H.X`, ... for a narrow format `G`). *)
     Definition boxTo (G : FpFmt) (x : Expr ty (Bit (fmtW G))) : Expr ty (Bit flen) := fpBox G x.

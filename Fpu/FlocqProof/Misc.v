@@ -28,7 +28,9 @@ From Stdlib Require Import String List ZArith Zmod Zmod.Bits Reals Lia Bool.
 From Stdlib Require Import Floats.SpecFloat.
 From Flocq Require Import Core.Core IEEE754.BinarySingleNaN IEEE754.Binary IEEE754.Bits.
 From Guru Require Import Primitives Library Syntax Combinators Notations Semantics.
-From Fpu Require Import FpUtil FpCore FpCoreRef FpUtilLemmas IntMulProof.
+From Common Require Import IntMulProof.
+From Common Require Import Util UtilLemmas.
+From Fpu Require Import FpCore FpCoreRef.
 From Fpu.FlocqProof Require Import Glue Flags Decode Unpack Mul.
 
 Import ListNotations.
@@ -61,6 +63,15 @@ Section Misc.
   Local Abbreviation uSNaN := (fun (u : type (FpUnpK e f)) => u.(Snd).(Snd).(Snd).(Snd).(Fst)).
   Local Abbreviation fl0 x := (evalExpr (flipSign e f type (And [ConstBool false; ConstBool false]) x)).
 
+  (* Negating nothing: the units outside the FMA unit use `b` as it is. *)
+  Lemma fl0_id : forall b : bits W, fl0 b = b.
+  Proof.
+    intros b.
+    change (Zmod.xor (Zmod.xor Zmod.zero b) (Zmod.of_Z (2 ^ (f + e + 1)) 0) = b).
+    apply Zmod.unsigned_inj; rewrite !bits.unsigned_xor, Zmod.unsigned_0, Zmod.unsigned_of_Z.
+    rewrite Z.lxor_0_l, Zmod_0_l; apply Z.lxor_0_r.
+  Qed.
+
   Definition cmpV (md : bits 2) (q : bool) (a b : bits W) (ua ub : type (FpUnpK e f)) : type (IntOutK xlen) :=
     let sa := uSign ua in let sb := uSign ub in
     let ma := Zmod.firstn (f + e) a in let mb := Zmod.firstn (f + e) b in
@@ -78,7 +89,7 @@ Section Misc.
   Lemma cmp_core : forall md q rm a b,
     (miscRef (mkOp false false true false false false md q) rm a b) @% "xres" = (cmpV md q a (fl0 b) (unp a) (unp (fl0 b))).(Fst) /\
     (miscRef (mkOp false false true false false false md q) rm a b) @% "flags" = (cmpV md q a (fl0 b) (unp a) (unp (fl0 b))).(Snd).(Fst).
-  Proof. intros; split; exact eq_refl. Qed.
+  Proof. intros; rewrite fl0_id; split; exact eq_refl. Qed.
 
   Definition mmV (isMax nanP : bool) (a b : bits W) (ua ub : type (FpUnpK e f)) : type (FpOutK e f) :=
     let sa := uSign ua in let sb := uSign ub in
@@ -94,7 +105,7 @@ Section Misc.
   Lemma mm_core : forall isMax nanP rm a b,
     (miscRef (mkOp true false false false isMax nanP Zmod.zero false) rm a b) @% "res" = (mmV isMax nanP a (fl0 b) (unp a) (unp (fl0 b))).(Fst) /\
     (miscRef (mkOp true false false false isMax nanP Zmod.zero false) rm a b) @% "flags" = (mmV isMax nanP a (fl0 b) (unp a) (unp (fl0 b))).(Snd).(Fst).
-  Proof. intros; split; exact eq_refl. Qed.
+  Proof. intros; rewrite fl0_id; split; exact eq_refl. Qed.
 
   Definition sjV (md : bits 2) (a b : bits W) : type (FpOutK e f) :=
     let sa := evalExpr (isNotZero (TruncMsb 1 (f + e) (Var type (Bit W) a))) in
@@ -106,7 +117,7 @@ Section Misc.
   Lemma sj_core : forall md rm a b,
     (miscRef (mkOp false true false false false false md false) rm a b) @% "res" = (sjV md a (fl0 b)).(Fst) /\
     (miscRef (mkOp false true false false false false md false) rm a b) @% "flags" = (sjV md a (fl0 b)).(Snd).(Fst).
-  Proof. intros; split; exact eq_refl. Qed.
+  Proof. intros; rewrite fl0_id; split; exact eq_refl. Qed.
 
   Definition clsV (a : bits W) (ua : type (FpUnpK e f)) : type (IntOutK xlen) :=
     let s := uSign ua in

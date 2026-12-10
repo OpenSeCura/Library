@@ -21,7 +21,8 @@
 
 From Stdlib Require Import String List ZArith Zmod Zmod.Bits Lia Bool.
 From Guru Require Import Primitives Library Syntax Combinators Notations Semantics.
-From Fpu Require Import FpUtil FpuArch ImplFpu.
+From Common Require Import Util.
+From Fpu Require Import FpuArch ImplFpu.
 
 Unset Implicit Arguments.
 

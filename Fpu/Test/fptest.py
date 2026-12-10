@@ -9,11 +9,12 @@ Generates cases, writes a Coq file that evaluates them with vm_compute, runs it,
 import math, os, random, re, subprocess, sys, tempfile
 from fractions import Fraction
 
-# Paths relative to this script: <Fpu>/Test/fptest.py, Guru at <Fpu>/../../Guru (as in _CoqProject).
+# Paths relative to this script: <Fpu>/Test/fptest.py, Guru at <Fpu>/../../Guru, Common at <Fpu>/../Common (as in _CoqProject).
 FPU = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # Exponent mode of FpCore: true = biased (hardware model), false = unbiased reference model.
 BM = os.environ.get('FPTEST_BM', 'true')
 GURU = os.path.normpath(os.path.join(FPU, '..', '..', 'Guru'))
+COMMON = os.path.normpath(os.path.join(FPU, '..', 'Common'))
 
 OPS = dict(ADD=0, SUB=1, MUL=2, DIV=3, SQRT=4, MADD=5, MSUB=6, NMSUB=7, NMADD=8,
            MIN=9, MAX=10, SGNJ=11, SGNJN=12, SGNJX=13,
@@ -446,7 +447,7 @@ def run_coq_file(body, tag):
     os.makedirs(d, exist_ok=True)
     vf = os.path.join(d, f'T_{tag}.v')
     open(vf, 'w').write(body)
-    out = subprocess.run(['rocq', 'compile', '-Q', FPU, 'Fpu', '-Q', GURU, 'Guru', vf],
+    out = subprocess.run(['rocq', 'compile', '-Q', FPU, 'Fpu', '-Q', COMMON, 'Common', '-Q', GURU, 'Guru', vf],
                          capture_output=True, text=True)
     if out.returncode != 0:
         print(out.stdout[-3000:], out.stderr[-3000:])
@@ -463,7 +464,8 @@ def run_coq3(e, f, xlen, cases, tag):
     out = run_coq_file(f'''
 From Stdlib Require Import String List ZArith Zmod.
 From Guru Require Import Primitives Library Syntax Combinators Notations Semantics.
-From Fpu Require Import FpUtil FpCore.
+From Common Require Import Util.
+From Fpu Require Import FpCore.
 Import ListNotations.
 Local Open Scope Z_scope.
 Local Open Scope string_scope.
@@ -496,7 +498,8 @@ def run_cvt(e1, f1, e2, f2, cases, tag):
     out = run_coq_file(f'''
 From Stdlib Require Import String List ZArith Zmod.
 From Guru Require Import Primitives Library Syntax Combinators Notations Semantics.
-From Fpu Require Import FpUtil FpCore.
+From Common Require Import Util.
+From Fpu Require Import FpCore.
 Import ListNotations.
 Local Open Scope Z_scope.
 Local Open Scope string_scope.
@@ -523,7 +526,8 @@ def run_coq(e, f, cases, tag):
     open(vf, 'w').write(f'''
 From Stdlib Require Import String List ZArith Zmod.
 From Guru Require Import Primitives Library Syntax Combinators Notations Semantics.
-From Fpu Require Import FpUtil FpCore.
+From Common Require Import Util.
+From Fpu Require Import FpCore.
 Import ListNotations.
 Local Open Scope Z_scope.
 Local Open Scope string_scope.
@@ -540,7 +544,7 @@ Definition cases : list (Z * Z * Z * Z * Z) := [
 
 Eval vm_compute in (map runOne cases).
 ''')
-    out = subprocess.run(['rocq', 'compile', '-Q', FPU, 'Fpu', '-Q', GURU, 'Guru', vf],
+    out = subprocess.run(['rocq', 'compile', '-Q', FPU, 'Fpu', '-Q', COMMON, 'Common', '-Q', GURU, 'Guru', vf],
                          capture_output=True, text=True)
     if out.returncode != 0:
         print(out.stdout[-3000:], out.stderr[-3000:])
@@ -612,7 +616,8 @@ def main_fli(e, f):
     out = run_coq_file(f'''
 From Stdlib Require Import String List ZArith Zmod.
 From Guru Require Import Primitives Library Syntax Combinators Notations Semantics.
-From Fpu Require Import FpUtil FpCore.
+From Common Require Import Util.
+From Fpu Require Import FpCore.
 Import ListNotations.
 Local Open Scope Z_scope.
 Eval vm_compute in (map (fun i => Zmod.unsigned (evalExpr (fliConstE {e} {f} type (Const type (Bit 5) (Zmod.of_Z _ i)))))

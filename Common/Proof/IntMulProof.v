@@ -24,7 +24,7 @@
 
 From Stdlib Require Import String List ZArith Znumtheory Zmod Zmod.Bits Lia Bool.
 From Guru Require Import Primitives Library Syntax Combinators Notations Semantics Composition Theorems HelperLemmas ActionSim.
-From Fpu Require Import IntMul.
+From Common Require Import IntMul.
 
 Set Implicit Arguments.
 Unset Strict Implicit.

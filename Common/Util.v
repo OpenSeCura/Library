@@ -15,7 +15,7 @@
  *)
 
 (*
- * Width-generic expression helpers for the FPU (`FpUtil.v`).
+ * Width-generic expression helpers (`Util.v`).
  *
  * - `zext i o` / `sext i o` / `trunc i o`: zero-extend / sign-extend / truncate a `Bit i` to a `Bit o` for symbolic widths
  *   (the width equation is discharged with `castBits`, which reduces on concrete widths).
