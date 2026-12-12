@@ -17,8 +17,9 @@
 (*
  * Architectural FP state (`FpuArch.v`), shared by the spec and the impl.
  *
- * `fpuArchTree flen` = Node "" [ fprs ; frm ; fflags ; fs ] where `fprs` is the list of 32
- * `flen`-bit registers `fpr_0 .. fpr_1f` (accessed with Guru's `readRegsList` / `writeRegsList`),
+ * `fpuArchTree flen` = Node "" [ fprs ; frm ; fflags ; fs ] where `fprs` is the list of
+ * `NumFprs = 2 ^ FprIdxSz` `flen`-bit registers, generated with one leaf per index and named
+ * `fpr_<index in hex>` (accessed with Guru's `readRegsList` / `writeRegsList`),
  * `frm` (3 bits), `fflags` (5 bits) and `fs` (the 2-bit `mstatus.FS` field).
  *
  * Gallina views of a state (`archFpr`, `archFrm`, `archFflags`, `archFs`) and updates
@@ -36,8 +37,10 @@ Local Open Scope string_scope.
 Local Open Scope Z_scope.
 Local Open Scope guru_scope.
 
+(* The one constant: the width of an FP register index (RISC-V: 5).  The number of registers is
+ * derived from it. *)
 Definition FprIdxSz : Z := 5.
-Definition NumFprs : nat := 32.
+Definition NumFprs : nat := Z.to_nat (2 ^ FprIdxSz).
 
 Section FpuArch.
   Variable flen : Z.

@@ -74,7 +74,7 @@ Local Open Scope guru_scope.
  * One-bit-per-register vectors
  * --------------------------------------------------------------------------- *)
 
-Definition RegVecSz : Z := 32.
+Definition RegVecSz : Z := 2 ^ FprIdxSz.
 
 Section BitVec.
   Variable ty : Kind -> Type.

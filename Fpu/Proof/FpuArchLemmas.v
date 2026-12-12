@@ -16,7 +16,7 @@
 
 (*
  * Lemmas about the architectural FP state (`FpuArchLemmas.v`):
- * - the register paths have length 32 and are pairwise distinct (`fprPaths_length`, `fprPaths_NoDup`);
+ * - the register paths have length `NumFprs = 2 ^ FprIdxSz` and are pairwise distinct (`fprPaths_length`, `fprPaths_NoDup`);
  * - each action of `FpuArch.v` in terms of the Gallina views (`evalActionPropGen_arch*`);
  * - read-after-write algebra of the views (`archFpr_setFpr_same`, ...).
  *)

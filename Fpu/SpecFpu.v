@@ -27,7 +27,7 @@
  * registers (as Zfhmin / Zfbfmin require).  Zfa FLI is not an operation: write `fliConst idx`
  * with `fpuWrite`.
  *
- * State: the architectural FP state `fpuArchTree` of `FpuArch.v` (registers `fpr_0 .. fpr_1f`,
+ * State: the architectural FP state `fpuArchTree` of `FpuArch.v` (the `2 ^ FprIdxSz` registers `fpr_<index>`,
  * `frm`, `fflags`, `fs`).
  *
  * Actions (all atomic; the impl offers the same calls with ready flags, see `ImplFpu.v`):
@@ -115,10 +115,10 @@ Definition FpuPktK (narrow : list FpFmt) : Kind :=
   STRUCT_TYPE {
     "op"   :: FpuOpK narrow ;
     "rm"   :: Bit 3 ;               (* static mode, or RmDyn *)
-    "rs1"  :: Bit 5 ;
-    "rs2"  :: Bit 5 ;
-    "rs3"  :: Bit 5 ;
-    "rd"   :: Bit 5
+    "rs1"  :: Bit FprIdxSz ;
+    "rs2"  :: Bit FprIdxSz ;
+    "rs3"  :: Bit FprIdxSz ;
+    "rd"   :: Bit FprIdxSz
   }.
 
 Section SpecFpu.
