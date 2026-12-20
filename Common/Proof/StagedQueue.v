@@ -412,7 +412,7 @@ Section IterQueue.
         assert (Hm : m = T x) by (destruct Hat as [_ [Hle _]]; lia); subst m.
         pose proof (InversionActionPropGen Hsem) as Hinv.
         destruct s as [busy [stepsRem [st []]]].
-        destruct Hat as [Hb [_ [Hrem Hst]]]; cbn [Fst Snd readDiffTupleStr getFinStructOption String.eqb Ascii.eqb fst snd eqb readDiffTuple finNum] in Hb, Hrem, Hst.
+        destruct Hat as [Hb [_ [Hrem Hst]]]; cbn [Fst Snd readField fieldCast fieldIdx id fst snd eqb readDiffTuple finNum] in Hb, Hrem, Hst.
         assert (Hsz_pos : 0 < stepsSz) by apply iterStepsSz_pos.
         assert (Hz : Zmod.eqb stepsRem 0%Zmod = true).
         { destruct (Zmod.eqb_spec stepsRem 0%Zmod) as [_ | Hnz]; [reflexivity |].
@@ -445,7 +445,7 @@ Section IterQueue.
       [| cbn; discriminate].
     intros _.
     destruct Hh as [[Hb _] | [x [m [-> Hat]]]]; [cbn in Hb; discriminate |].
-    destruct Hat as [_ [Hle [Hrem Hst]]]; cbn [Fst Snd readDiffTupleStr getFinStructOption String.eqb Ascii.eqb fst snd eqb readDiffTuple finNum] in Hrem, Hst.
+    destruct Hat as [_ [Hle [Hrem Hst]]]; cbn [Fst Snd readField fieldCast fieldIdx id fst snd eqb readDiffTuple finNum] in Hrem, Hst.
     assert (Hu : Zmod.unsigned stepsRem = 0) by (apply Zmod.eqb_eq in Hz; rewrite Hz; apply Zmod.unsigned_0).
     rewrite Hu in Hrem.
     assert (Hm : m = T x) by lia; subst m.

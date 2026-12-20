@@ -23,7 +23,7 @@ Lemma fpUnpack_exp_rng : forall e f (a : type (FpBits e f)), 1 <= e -> 0 <= f ->
 Proof.
   intros e f a He Hf Hfe.
   unfold fpUnpack; cbn [evalLetExpr].
-  cbn [evalExpr readDiffTupleStr getFinStructOption String.eqb Ascii.eqb fst eqb readDiffTuple
+  cbn [evalExpr readField fieldCast fieldIdx id fst eqb readDiffTuple
        finNum Fst Snd mapDiffTuple fold_left map evalOrBinary evalBinary KindCustomInd getDefault cst].
   cbn [snd evalExpr].
   unfold expUnpack.

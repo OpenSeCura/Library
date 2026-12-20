@@ -373,7 +373,7 @@ Section FpuContract.
       assert (Hiq0 : iqOfG pre = []) by (rewrite iqOf_unc, Hpre; reflexivity).
       eexists; split.
       + exists (map entP (iqOfG post)); split; [| reflexivity].
-        unfold IntOk in Hi; rewrite Hi, Hg, iqOf_app, Hiq0, <- Hx; reflexivity.
+        unfold IntOk in Hi; rewrite Hi, Hg, iqOf_app, Hiq0; change (id (Fst r)) with (r @% "data") in Hx; rewrite <- Hx; reflexivity.
       + apply (view_intro _ _ _ _ _ _ _ _ _ H' (eq_sym Hfold)).
         unfold IntOk; rewrite iqOf_app, Hiq0; reflexivity.
     - rewrite (Hf eq_refl); eexists; split; [reflexivity |].
@@ -725,7 +725,7 @@ Section StandardWf.
       split; [exact (eq_trans (f_equal (fun o : type (FUOutK F xlen) => (o @% "res") @% "writesF")
                                        (fuSpec_narrow F xlen wlen narrow x Hop))
                               (narrow_wf F xlen narrow x Hidx)) |].
-      unfold wfOf; rewrite (narrow_not_writesX narrow _ Hop); reflexivity.
+      unfold wfOf; change (id (Fst x)) with (x @% "pkt") in Hop; rewrite (narrow_not_writesX narrow _ Hop); reflexivity.
     - apply evalExpr_Or_true in Hacc.
       inversion Hacc as [? ? Ht | ? ? Hacc1]; subst; [apply (wf_tag x "div"); [cbn; tauto | exact Ht] |].
       inversion Hacc1 as [? ? Ht | ? ? Hacc2]; subst; [apply (wf_tag x "sqrt"); [cbn; tauto | exact Ht] | inversion Hacc2].

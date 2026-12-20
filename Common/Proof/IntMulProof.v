@@ -349,7 +349,7 @@ Section ParameterizedStageArithmetic.
     assert (Hi_eq3 : d - Z.of_nat i = Z.of_nat (S k)) by (unfold d, i; lia).
     assert (Hi_eq4 : Z.of_nat i = d - Z.of_nat (S k)) by (unfold d, i; lia).
     cbn [evalLetExpr mulBitStep].
-    cbv [readDiffTupleStr getFinStructOption String.eqb Ascii.eqb fst eqb readDiffTuple finNum Fst Snd].
+    cbv [readField fieldCast fieldIdx id fst eqb readDiffTuple finNum Fst Snd].
     change (evalExpr (Const type (Bit d) (bits.of_Z d (d - 1)))) with (bits.of_Z d (d - 1)).
     split.
     - apply (sll_1_iter_mod op1 shiftOp1 k Hd Hshift).
@@ -407,7 +407,7 @@ Section ParameterizedStageArithmetic.
   Proof.
     induction k as [| k' IH]; intros op1 extOp2 initMulAcc c Hk Hinit out; unfold out; clear out.
     - simpl.
-      cbv [readDiffTupleStr getFinStructOption String.eqb Ascii.eqb fst eqb readDiffTuple finNum Fst Snd].
+      cbv [readField fieldCast fieldIdx id fst eqb readDiffTuple finNum Fst Snd].
       change (evalExpr (Const type (Bit d) (bits.of_Z d (d - 1)))) with (bits.of_Z d (d - 1)).
       replace (Z.of_nat 0) with 0 by reflexivity.
       replace (d - 0) with d by lia.

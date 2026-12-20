@@ -219,7 +219,7 @@ Lemma fpUnpack_sig_ge : forall (e f : Z) (x : type (FpBits e f)),
 Proof.
   intros e f x Hf.
   unfold fpUnpack; cbn [evalLetExpr].
-  cbn [evalExpr readDiffTupleStr getFinStructOption String.eqb Ascii.eqb fst eqb readDiffTuple
+  cbn [evalExpr readField fieldCast fieldIdx id fst eqb readDiffTuple
        finNum Fst Snd mapDiffTuple fold_left map evalOrBinary evalBinary KindCustomInd getDefault cst].
   cbn [snd evalExpr].
   apply unsigned_or_pow2_ge; lia.
